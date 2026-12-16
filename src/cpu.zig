@@ -14,6 +14,21 @@ pub fn matmul(
     bias: if (with_bias) *const [n]f32 else void,
     out: *[m * n]f32,
 ) void {
+    multiply(m, k, n, a, b, if (with_bias) bias else null, with_relu, out);
+}
+
+/// Shared SIMD implementation. Static callers specialize dimensions and
+/// epilogue flags. Runtime callers supply the same values from a checked plan.
+pub inline fn multiply(
+    m: usize,
+    k: usize,
+    n: usize,
+    a: []const f32,
+    b: []const f32,
+    bias: ?[]const f32,
+    with_relu: bool,
+    out: []f32,
+) void {
     const Vec = @Vector(lanes, f32);
     const full_cols = n - n % lanes;
 
@@ -28,14 +43,14 @@ pub fn matmul(
                 const weights: Vec = b[p * n + col ..][0..lanes].*;
                 sum += @as(Vec, @splat(x)) * weights;
             }
-            if (with_bias) sum += @as(Vec, bias[col..][0..lanes].*);
+            if (bias) |v| sum += @as(Vec, v[col..][0..lanes].*);
             if (with_relu) sum = @max(sum, @as(Vec, @splat(0)));
             dst[col..][0..lanes].* = sum;
         }
         while (col < n) : (col += 1) {
             var sum: f32 = 0;
             for (lhs, 0..) |x, p| sum += x * b[p * n + col];
-            if (with_bias) sum += bias[col];
+            if (bias) |v| sum += v[col];
             if (with_relu) sum = @max(sum, 0);
             dst[col] = sum;
         }

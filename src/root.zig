@@ -1,49 +1,31 @@
-//! A compile-time frontend for chains of dense f32 layers on the CPU.
+//! Compile-time and runtime entry points for row-major f32 tensor graphs.
 const std = @import("std");
 const planner = @import("plan.zig");
-const cpu = @import("cpu.zig");
+const backend = @import("backend.zig");
+pub const ir = @import("ir.zig");
 
-pub const Shape = planner.Shape;
+pub const Shape = ir.Shape;
 pub const Op = planner.Op;
+pub const Node = ir.Node;
+pub const Graph = ir.Graph;
+pub const GraphPlan = planner.GraphPlan;
+pub const Options = planner.Options;
+pub const Device = backend.Device;
 
-/// Turn a static sequence of operations into a specialized native function.
-/// Supply weights and bias values at runtime in operator order.
+/// Original dense-chain syntax, lowered through the graph planner.
 pub fn compile(comptime shape: Shape, comptime ops: []const Op) type {
+    @setEvalBranchQuota(10000 + 1000 * ops.len);
     const plan = planner.lower(shape, ops) catch |err|
+        @compileError("invalid ML chain: " ++ @errorName(err));
+    return backend.specialize(plan);
+}
+
+/// Specialize a fixed graph. Use GraphPlan(capacity).init for runtime input.
+pub fn compileGraph(comptime graph: Graph, comptime options: Options) type {
+    @setEvalBranchQuota(10000 + 1000 * graph.nodes.len + 100 * graph.nodes.len * graph.nodes.len);
+    const plan = GraphPlan(graph.nodes.len).init(graph, options) catch |err|
         @compileError("invalid ML graph: " ++ @errorName(err));
-
-    return struct {
-        pub const kernel_count = plan.count;
-        pub const output_shape: Shape = .{ .rows = shape.rows, .cols = plan.kernels[kernel_count - 1].n };
-        pub const input_len = shape.rows * shape.cols;
-        pub const output_len = output_shape.rows * output_shape.cols;
-        pub const param_len = plan.param_len;
-        pub const scratch_len = plan.scratch_len;
-
-        fn temp(scratch: *[scratch_len]f32, comptime index: usize, comptime len: usize) *[len]f32 {
-            const offset = if (index % 2 == 0) 0 else scratch_len - len;
-            return scratch[offset..][0..len];
-        }
-
-        /// Scratch and output must be disjoint from each other and all inputs.
-        pub fn run(
-            input: *const [input_len]f32,
-            params: *const [param_len]f32,
-            scratch: *[scratch_len]f32,
-            output: *[output_len]f32,
-        ) void {
-            inline for (plan.kernels[0..kernel_count], 0..) |layer, i| {
-                const m = shape.rows;
-                const k = layer.k;
-                const n = layer.n;
-                const src = if (i == 0) input else temp(scratch, i - 1, m * k);
-                const dst = if (i + 1 == kernel_count) output else temp(scratch, i, m * n);
-                const weights = params[layer.param_offset..][0 .. k * n];
-                const bias = if (layer.bias) params[layer.param_offset + k * n ..][0..n] else {};
-                cpu.matmul(m, k, n, layer.bias, layer.relu, src, weights, bias, dst);
-            }
-        }
-    };
+    return backend.specialize(plan);
 }
 
 test "one fused layer needs no intermediate storage" {

@@ -26,3 +26,7 @@ jobs:
           set -eo pipefail
           zig build run | grep -Fx 'Predictions: [7.5, -2.5]'
       - run: zig build bench -Doptimize=fast
+      - run: zig build plan
+      - name: Check all residual benchmark variants
+        shell: bash
+        run: zig build graph-bench -Doptimize=fast > /dev/null

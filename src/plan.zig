@@ -1,90 +1,200 @@
-//! Validate the operator sequence and fuse each dense layer into one kernel.
+//! Lower a validated DAG to one CPU schedule shared by both frontends.
 const std = @import("std");
+const ir = @import("ir.zig");
+const backend = @import("backend.zig");
+const Id = ir.Id;
+const Shape = ir.Shape;
 
-pub const Shape = struct {
-    rows: usize,
-    cols: usize,
+pub const Options = struct {
+    optimize: bool = true,
+    device: backend.Device = .cpu,
+};
 
-    fn elements(self: Shape) !usize {
-        if (self.rows == 0 or self.cols == 0) return error.EmptyDimension;
-        return checkedLen(try std.math.mul(usize, self.rows, self.cols));
+pub const Op = union(enum) { matmul: Shape, bias: usize, relu };
+
+/// Adapt the original chain syntax, preserving its stricter operator grammar.
+pub fn lower(input: Shape, comptime ops: []const Op) !GraphPlan(ops.len) {
+    _ = try input.elements();
+    if (ops.len == 0) return error.EmptyGraph;
+    var nodes: [ops.len]ir.Node = undefined;
+    for (ops, 0..) |op, i| {
+        if (i == 0 and op != .matmul) return error.ExpectedMatmul;
+        nodes[i] = switch (op) {
+            .matmul => |weights| .{ .matmul = .{ .src = i, .weights = weights } },
+            .bias => |width| blk: {
+                if (ops[i - 1] != .matmul) return error.BiasMustFollowMatmul;
+                break :blk .{ .bias = .{ .src = i, .width = width } };
+            },
+            .relu => .{ .relu = i },
+        };
     }
-};
+    return GraphPlan(ops.len).init(.{ .input = input, .nodes = &nodes, .outputs = &.{ops.len} }, .{});
+}
 
-/// Each matmul consumes a row-major weight matrix from the parameter buffer.
-/// Bias consumes one value per output column. ReLU consumes no parameters.
-pub const Op = union(enum) {
-    matmul: Shape,
-    bias: usize,
-    relu,
-};
-
-const Kernel = struct {
-    k: usize,
-    n: usize,
-    param_offset: usize,
-    bias: bool = false,
-    relu: bool = false,
-};
-
-fn Plan(comptime capacity: usize) type {
+/// Bounded storage lets the same logic run at comptime and runtime. The
+/// completed plan owns every field it needs, including inferred shapes.
+pub fn GraphPlan(comptime capacity: usize) type {
     return struct {
-        kernels: [capacity]Kernel = undefined,
-        count: usize = 0,
-        param_len: usize = 0,
+        const Self = @This();
+        tensors: [capacity + 1]ir.Tensor = undefined,
+        slots: [capacity + 1]backend.Slot = @splat(.{}),
+        steps: [capacity]backend.Step = undefined,
+        node_count: usize,
+        kernel_count: usize = 0,
+        input_len: usize,
+        param_len: usize,
+        output_len: usize,
         scratch_len: usize = 0,
-    };
-}
+        chain: bool = false,
+        optimized: bool,
 
-// A buffer must be addressable in bytes as well as in f32 elements.
-fn checkedLen(len: usize) !usize {
-    if (len > std.math.maxInt(usize) / @sizeOf(f32)) return error.Overflow;
-    return len;
-}
-
-pub fn lower(input: Shape, comptime ops: []const Op) !Plan(ops.len) {
-    var plan: Plan(ops.len) = .{};
-    var shape = input;
-    var size = try shape.elements();
-    var previous_temp: usize = 0;
-
-    for (ops) |op| switch (op) {
-        .matmul => |weights| {
-            const weight_len = try weights.elements();
-            if (shape.cols != weights.rows) return error.MatmulShapeMismatch;
-
-            // Only adjacent intermediates overlap in time. Alternate between
-            // the front and back of a buffer sized for the largest live pair.
-            if (plan.count > 0) {
-                plan.scratch_len = @max(plan.scratch_len, try checkedLen(previous_temp + size));
-                previous_temp = size;
-            }
-            plan.kernels[plan.count] = .{
-                .k = weights.rows,
-                .n = weights.cols,
-                .param_offset = plan.param_len,
+        pub fn init(g: ir.Graph, opts: Options) !Self {
+            if (opts.device != .cpu) return error.UnsupportedDevice;
+            var self: Self = .{
+                .node_count = g.nodes.len,
+                .input_len = try g.input.elements(),
+                .param_len = 0,
+                .output_len = 0,
+                .optimized = opts.optimize,
             };
-            plan.count += 1;
-            plan.param_len = try checkedLen(plan.param_len + weight_len);
-            shape.cols = weights.cols;
-            size = try shape.elements();
-        },
-        .bias => |width| {
-            if (plan.count == 0) return error.ExpectedMatmul;
-            const last = &plan.kernels[plan.count - 1];
-            if (last.bias or last.relu) return error.BiasMustFollowMatmul;
-            if (width != shape.cols) return error.BiasShapeMismatch;
-            last.bias = true;
-            plan.param_len = try checkedLen(plan.param_len + width);
-        },
-        .relu => {
-            if (plan.count == 0) return error.ExpectedMatmul;
-            // ReLU is idempotent, so consecutive ReLUs share one flag.
-            plan.kernels[plan.count - 1].relu = true;
-        },
+            var order: [capacity]Id = undefined;
+            const sizes = try ir.verify(g, &self.tensors, &order);
+            self.param_len = sizes.params;
+            self.output_len = sizes.outputs;
+            self.slots[0] = .{ .place = .input, .len = self.input_len };
+            if (capacity != 0) {
+                self.schedule(g, order[0..g.nodes.len]);
+                try self.allocate();
+            }
+            return self;
+        }
+
+        fn schedule(self: *Self, g: ir.Graph, order: []const Id) void {
+            var needed: [capacity + 1]bool = @splat(!self.optimized);
+            var uses: [capacity + 1]usize = @splat(0);
+            for (g.outputs) |id| needed[id] = true;
+            var i = order.len;
+            while (i != 0) {
+                i -= 1;
+                const id = order[i];
+                if (!needed[id]) continue;
+                const node = g.nodes[id - 1];
+                for ([_]?Id{ node.source(), node.second() }) |dep| {
+                    const parent = dep orelse continue;
+                    needed[parent] = true;
+                    uses[parent] += 1;
+                }
+            }
+
+            var producer: [capacity + 1]?usize = @splat(null);
+            for (order) |id| {
+                if (!needed[id]) continue;
+                const node = g.nodes[id - 1];
+                const src = node.source();
+                const offset = self.tensors[id].param_offset;
+                // A separately exported value must survive even if it only
+                // has one internal consumer. Never move bias past a ReLU.
+                if (self.optimized and uses[src] == 1 and self.tensors[src].output_offset == null) {
+                    if (producer[src]) |index| {
+                        const step = &self.steps[index];
+                        if (step.fuse(node, offset)) {
+                            step.result = id;
+                            producer[id] = index;
+                            continue;
+                        }
+                    }
+                }
+                const index = self.kernel_count;
+                self.steps[index] = backend.select(node, id, offset, index);
+                producer[id] = index;
+                self.kernel_count += 1;
+            }
+
+            // Compute live intervals on the final schedule, after fusion.
+            self.chain = g.outputs.len == 1 and self.kernel_count > 0;
+            var prev: Id = 0;
+            for (self.steps[0..self.kernel_count], 0..) |step, index| {
+                if (step.lhs != prev or step.rhs != null) self.chain = false;
+                prev = step.result;
+                for ([_]?Id{ step.lhs, step.rhs }) |dep| {
+                    const parent = dep orelse continue;
+                    if (producer[parent]) |p| self.steps[p].last_use = index;
+                }
+                const value = self.tensors[step.result];
+                self.slots[step.result] = .{
+                    .place = if (value.output_offset != null) .output else .scratch,
+                    .offset = value.output_offset orelse 0,
+                    .len = value.len,
+                };
+            }
+            self.chain = self.chain and prev == g.outputs[0];
+        }
+
+        fn allocate(self: *Self) !void {
+            const steps = self.steps[0..self.kernel_count];
+            if (self.chain) {
+                // Only two neighboring intermediates can coexist in a chain.
+                var last: usize = 0;
+                for (steps) |step| {
+                    const slot = self.slots[step.result];
+                    if (slot.place != .scratch) continue;
+                    self.scratch_len = @max(self.scratch_len, try ir.checkedLen(last + slot.len));
+                    last = slot.len;
+                }
+                for (steps, 0..) |step, i| {
+                    const slot = &self.slots[step.result];
+                    if (slot.place == .scratch and i % 2 != 0) slot.offset = self.scratch_len - slot.len;
+                }
+                return;
+            }
+
+            // Linear scan with a sorted list of live blocks. A tensor read
+            // at step i is still live when that step chooses its destination.
+            var active: [capacity]usize = undefined;
+            var count: usize = 0;
+            for (steps, 0..) |step, i| {
+                const dst = &self.slots[step.result];
+                if (dst.place != .scratch) continue;
+                var live: usize = 0;
+                for (active[0..count]) |p| {
+                    if (steps[p].last_use < i) continue;
+                    active[live] = p;
+                    live += 1;
+                }
+                var pos: usize = 0;
+                while (pos < live) : (pos += 1) {
+                    const block = self.slots[steps[active[pos]].result];
+                    if (dst.offset + dst.len <= block.offset) break;
+                    dst.offset = block.offset + block.len;
+                }
+                self.scratch_len = @max(self.scratch_len, try ir.checkedLen(dst.offset + dst.len));
+                std.mem.copyBackwards(usize, active[pos + 1 .. live + 1], active[pos..live]);
+                active[pos] = i;
+                count = live + 1;
+            }
+        }
+
+        /// Inputs and parameters are read-only. All writable slices must
+        /// be disjoint from each other and both read-only slices.
+        pub fn run(self: *const Self, input: []const f32, params: []const f32, scratch: []f32, output: []f32) !void {
+            if (input.len != self.input_len or params.len != self.param_len or
+                scratch.len < self.scratch_len or output.len != self.output_len) return error.BufferSizeMismatch;
+            const temp = scratch[0..self.scratch_len];
+            if (overlaps(input, output) or overlaps(params, output) or overlaps(temp, output) or
+                overlaps(temp, input) or overlaps(temp, params)) return error.OverlappingBuffers;
+            backend.execute(self, input, params, temp, output);
+        }
+
+        pub fn dump(self: *const Self, w: *std.Io.Writer) !void {
+            try backend.dump(self, w);
+        }
     };
-    if (plan.count == 0) return error.EmptyGraph;
-    return plan;
+}
+
+fn overlaps(a: []const f32, b: []const f32) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    return @intFromPtr(a.ptr) < @intFromPtr(b[b.len..].ptr) and
+        @intFromPtr(b.ptr) < @intFromPtr(a[a.len..].ptr);
 }
 
 test "reject invalid tensor shapes and oversized buffers" {
