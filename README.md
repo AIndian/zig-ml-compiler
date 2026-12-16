@@ -5,6 +5,12 @@ Describe the model in Zig and supply weights and inputs at runtime. The compiler
 checks shapes, fuses operations, and plans temporary storage at compile time.
 Zig generates the native CPU code.
 
+## Project guides
+
+- [One-page overview (PDF)](docs/COMPILER.pdf) traces both predictions and maps the source files.
+- [Code walkthrough and glossary](docs/WALKTHROUGH.md) explains the Zig syntax, memory layout, tests and benchmark.
+- [Production roadmap](ROADMAP.md) sets out the CPU and GPU performance targets, CUDA implementation plan and release criteria.
+
 ## Run the example
 
 Use [Zig 0.17.1](https://ziglang.org/download/#release-0.17.1). The project
