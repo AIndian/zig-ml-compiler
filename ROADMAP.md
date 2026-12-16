@@ -29,6 +29,8 @@ These are proposed milestones and acceptance thresholds. No calendar dates or pe
 
 ### 0.1 · Build a trustworthy comparison
 
+**Implementation update, December 16, 2026.** The [first implementation](https://github.com/AIndian/zig-ml-compiler/commit/f80e390) adds the independent reference, rectangular fixture, per-call measurements and two-platform checks. See the [test and benchmark report](benchmarks/RESULTS.md) for the measured CPU results, limitations and follow-up work. The full release workload matrix below remains a later qualification goal.
+
 1. Add `tests/reference.zig` with an independent, unfused interpreter. Accumulate products in `f64`, then apply bias and activation in order. Preserve the seven exact tests. Add at least 1,000 seeded, bounded random cases including negative inputs, mixed scales, cancellation, odd widths, empty dimensions and incompatible shapes. Save any failure as a small fixture.
 2. Extend [bench.zig](src/bench.zig) to emit machine-readable samples. Include revision, Zig flags, hardware, software versions, thread count, seed, shape, precision and memory placement. Separate compile time, model preparation, first call, warm calls and peak memory. Retain the current command as a smoke test.
 3. Run formatting, debug tests, optimized tests and the demo on Windows and Linux for each change. Keep timing comparisons on a quiet, dedicated machine. Use a small set of hand-computed examples to catch common mistakes shared by both implementations.

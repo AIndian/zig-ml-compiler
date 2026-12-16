@@ -2,7 +2,7 @@
 
 [One-page PDF](COMPILER.pdf) · [Roadmap](../ROADMAP.md) · [Zig notation](#reading-zig) · [Roadmap glossary](#roadmap-glossary)
 
-Start with [the example](../src/main.zig). It takes two rows of numbers and predicts **7.5** for the first and **−2.5** for the second. This guide traces every operation, then explains how the compiler avoids storing unnecessary results. Source ranges refer to [the initial implementation](https://github.com/AIndian/zig-ml-compiler/tree/4ad46a5).
+Start with [the example](../src/main.zig). It takes two rows of numbers and predicts **7.5** for the first and **−2.5** for the second. This guide traces every operation, then explains how the compiler avoids storing unnecessary results. Source ranges refer to [the v0.1 implementation](https://github.com/AIndian/zig-ml-compiler/tree/f80e390).
 
 ## What gets compiled?
 
@@ -94,10 +94,11 @@ The plan starts the first matrix at index 0 and its bias at 6. The second matrix
 
 | Source | Purpose |
 | --- | --- |
-| [1–17](../src/bench.zig#L1-L17) | Compile a single fused layer for 16 rows of 128 inputs and 128 outputs. Initialize the buffers with repeating values so runs receive the same data. |
-| [19–23](../src/bench.zig#L19-L23) | Run 16 untimed warmups to reduce startup effects. |
-| [24–33](../src/bench.zig#L24-L33) | Read the awake clock before and after 1,000 calls. `doNotOptimizeAway` discourages the optimizer from removing work or moving it outside the loop. |
-| [35–40](../src/bench.zig#L35-L40) | Sum the final output using wider `f64` arithmetic. Print that checksum and elapsed nanoseconds divided by 1,000, rounded down. A nanosecond is one billionth of a second. |
+| [1–18](../src/bench.zig#L1-L18) | Run the original smoke benchmark or select three shapes with `--samples`. The latter writes one JSON object per shape to standard output. |
+| [20–39](../src/bench.zig#L20-L39) | Compile a specialized layer for each shape. Fill the buffers deterministically, then time the first inference separately. |
+| [41–54](../src/bench.zig#L41-L54) | Run 20 warmups and 1,000 measured calls. `doNotOptimizeAway` keeps observable work inside the loop. The smoke test reads the clock around the entire loop. Sampling adds two clock reads per call. |
+| [56–71](../src/bench.zig#L56-L71) | Compute a checksum. For the tiny case, also time 100 groups of 128 calls so even a coarse clock can measure useful work. |
+| [72–100](../src/bench.zig#L72-L100) | Export metadata, timings in nanoseconds and final predictions, or print one mean time and checksum. A nanosecond is one billionth of a second. |
 
 A **checksum** is a quick summary. Swapping two predictions preserves their sum, so a matching checksum cannot prove correctness. The **mean** is total time divided by calls. It does not reveal the slowest calls. This benchmark provides no GPU measurements.
 
@@ -110,16 +111,27 @@ A **checksum** is a quick summary. Swapping two predictions preserves their sum,
 | [root.zig 86](../src/root.zig#L86) | A wider layer late in a two-row network needed more live storage than planned. |
 | [cpu.zig 45](../src/cpu.zig#L45) | A narrow, full-vector or mixed-width product differed from simple scalar loops for one of four bias/activation combinations. |
 | [cpu.zig 76](../src/cpu.zig#L76) | Adding bias too early lost it during cancellation. In `f32`, adding 1 to `10²⁰` can round away. Summing `10²⁰` and `−10²⁰` first preserves the later bias of 1. |
+| [plan.zig 112](../src/plan.zig#L112) | The compiler missed an empty dimension or incompatible inner width across 128 seeded trials. |
+| [reference.zig 46](../tests/reference.zig#L46) | A hand-computed 3×5×7 layer was wrong, or its first output failed to expose deliberately reversed bias. |
+| [reference.zig 96](../tests/reference.zig#L96) | The compiled result diverged from independent, unfused 64-bit calculations on a generated graph. |
+
+The [reference interpreter](../tests/reference.zig#L6-L39) alternates two arrays and executes one operator at a time. It consumes the parameter stream directly so a planner offset error does not propagate into the expected answer. [The comparison](../tests/reference.zig#L41-L44) allows a small absolute error near zero and a relative error that grows with the expected magnitude. [The generator](../tests/reference.zig#L80-L95) uses a repeatable seed and records any numerical mismatch in `reference-failure.txt`.
 
 ## 6. Build and repository files
 
 | File | Why it exists |
 | --- | --- |
-| [build.zig](../build.zig) | Zig's build instructions. Lines 1–10 select the target machine and optimization setting and expose `ml`. Lines 12–13 compile and run tests. Lines 15–25 create and install `ml-demo` and wire `run`. Lines 27–37 create `ml-bench` and wire `bench`. Both programs import the same module. |
+| [build.zig](../build.zig) | Zig's build instructions. Lines 1–10 select the target machine and optimization setting and expose `ml`. Lines 12–23 run the compiler tests and independent reference tests. Lines 25–35 create and install `ml-demo`. Lines 37–49 create `ml-bench`, pass arguments through and optionally install the binary. Both programs import the same module. |
 | [build.zig.zon](../build.zig.zon) | Package metadata in Zig Object Notation. It sets the name, version `0.0.1`, minimum Zig version, stable package identity (fingerprint) and included paths. The package list controls Zig distribution, independently of what Git tracks. |
 | [.zigversion](../.zigversion) | Records `0.17.1` for developers and version managers. It does not install Zig. |
 | [.gitignore](../.gitignore) | Keeps the two possible local compiler cache directories, `zig-out/` build products and the local `.tools/` installation out of Git. A cache stores reusable results to speed up later builds. |
 | [.gitattributes](../.gitattributes) | Git detects text and uses LF (line feed) endings. This reduces Windows and Linux line-ending differences. |
+| [tests/reference.zig](../tests/reference.zig) | The correctness oracle, a slower independent calculation used to check the optimized math. |
+| [.github/workflows/zig.yml](../.github/workflows/zig.yml) | Continuous integration runs formatting checks, tests, the demo and a smoke benchmark on Windows and Linux. |
+| [benchmarks/collect.py](../benchmarks/collect.py) | A Linux driver that builds executables, rotates process order, records memory and checks FP32 results against exact integer arithmetic. |
+| [benchmarks/ox_dense.ml](../benchmarks/ox_dense.ml) | An independent eight-lane OxCaml implementation of the 16×128×128 case for comparison. |
+| [benchmarks/clock.c](../benchmarks/clock.c) | Exposes the monotonic system clock to OxCaml and aborts if a required SIMD instruction fails to lower. |
+| [benchmarks/RESULTS.md](../benchmarks/RESULTS.md) and [raw JSON](../benchmarks/v0.1-linux.json) | Describe the experiment and preserve each timing observation for analysis. |
 | [README.md](../README.md) | Quick start, model declaration and current scope. |
 | [ROADMAP.md](../ROADMAP.md) | Proposed milestones, benchmarks, tests and release decisions. |
 | [docs/COMPILER.pdf](COMPILER.pdf) | A printable one-page explanation of the demo and file map. |
@@ -134,7 +146,7 @@ zig build test
 zig build bench -Doptimize=fast
 ```
 
-The first command installs the demo into `zig-out/bin`. The next runs it, the third checks the seven test blocks, and the last times an optimized executable. The build **target** selects the system and processor. The **optimization mode** controls how aggressively Zig optimizes the generated instructions. Run debug tests as well as optimized tests.
+The first command installs the demo into `zig-out/bin`. The next runs it, the third checks the ten test blocks, and the last times an optimized executable. The build **target** selects the system and processor. The **optimization mode** controls how aggressively Zig optimizes the generated instructions. Run debug tests as well as optimized tests.
 
 ## Reading Zig
 

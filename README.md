@@ -10,6 +10,7 @@ Zig generates the native CPU code.
 - [One-page overview (PDF)](docs/COMPILER.pdf) traces both predictions and maps the source files.
 - [Code walkthrough and glossary](docs/WALKTHROUGH.md) explains the Zig syntax, memory layout, tests and benchmark.
 - [Production roadmap](ROADMAP.md) sets out the CPU and GPU performance targets, CUDA implementation plan and release criteria.
+- [v0.1 test and benchmark report](benchmarks/RESULTS.md) compares the generated CPU kernel with an independent OxCaml implementation and links the raw measurements.
 
 ## Run the example
 
@@ -66,8 +67,17 @@ Keep scratch and output separate from each other and both read-only arrays.
   applying the fused operations. Inference requires no heap allocation.
 
 The [benchmark](src/bench.zig) warms up a single fused layer, then reports
-mean time per batch of 16 inputs over 1,000 runs and a checksum. Use the same
-CPU, Zig version and optimization mode when comparing changes.
+mean time per batch of 16 inputs over 1,000 runs and a checksum. For individual
+timings on three matrix sizes, run `zig build bench -Doptimize=fast -- --samples`.
+It emits one JSON object per shape, including the final output. The
+[Linux collector](benchmarks/collect.py) adds revision, build and memory
+measurements, and checks every output element. Only the optional comparison
+needs OxCaml. The compiler and its tests still need just Zig.
+
+The [reference tests](tests/reference.zig) run 1,200 seeded cases against
+independent 64-bit arithmetic. A mismatch prints the seed and saves the
+first failing value in `reference-failure.txt`. Run `zig build test` on the
+same revision and toolchain to repeat that sequence.
 
 The current scope is a linear chain of static, two-dimensional `f32` layers.
 Branching graphs, model-file import, training, and GPU execution are outside
