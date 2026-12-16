@@ -10,7 +10,17 @@ pub fn build(b: *std.Build) void {
     });
 
     const tests = b.addTest(.{ .root_module = ml });
-    b.step("test", "Run compiler and kernel tests").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Run compiler, kernel and reference tests");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    const reference = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/reference.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ml", .module = ml }},
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(reference).step);
 
     const demo = b.addExecutable(.{
         .name = "ml-demo",
@@ -33,5 +43,8 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "ml", .module = ml }},
         }),
     });
-    b.step("bench", "Time a fused dense layer").dependOn(&b.addRunArtifact(bench).step);
+    const run_bench = b.addRunArtifact(bench);
+    run_bench.addPassthruArgs();
+    b.step("bench", "Time a fused dense layer").dependOn(&run_bench.step);
+    b.step("bench-bin", "Install the benchmark for repeatable runs").dependOn(&b.addInstallArtifact(bench, .{}).step);
 }

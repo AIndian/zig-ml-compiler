@@ -108,3 +108,15 @@ test "reject invalid operator order instead of silently moving bias" {
     try std.testing.expectError(error.BiasMustFollowMatmul, lower(shape, &.{ mm, .relu, .{ .bias = 2 } }));
     try std.testing.expectError(error.BiasMustFollowMatmul, lower(shape, &.{ mm, .{ .bias = 2 }, .{ .bias = 2 } }));
 }
+
+test "seeded invalid inputs fail before a kernel can run" {
+    const ops = [_]Op{.{ .matmul = .{ .rows = 5, .cols = 7 } }};
+    var rng = std.Random.DefaultPrng.init(0x51a9);
+    for (0..128) |_| {
+        const rows = 1 + rng.random().uintLessThan(usize, 128);
+        const width = 6 + rng.random().uintLessThan(usize, 128);
+        try std.testing.expectError(error.EmptyDimension, lower(.{ .rows = 0, .cols = width }, &ops));
+        try std.testing.expectError(error.EmptyDimension, lower(.{ .rows = rows, .cols = 0 }, &ops));
+        try std.testing.expectError(error.MatmulShapeMismatch, lower(.{ .rows = rows, .cols = width }, &ops));
+    }
+}

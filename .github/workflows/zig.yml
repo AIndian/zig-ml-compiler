@@ -1,0 +1,28 @@
+name: Zig checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - run: zig fmt --check build.zig build.zig.zon src tests
+      - run: zig build test --summary all
+      - run: zig build test -Doptimize=fast --summary all
+      - name: Verify both predictions
+        shell: bash
+        run: |
+          set -eo pipefail
+          zig build run | grep -Fx 'Predictions: [7.5, -2.5]'
+      - run: zig build bench -Doptimize=fast
