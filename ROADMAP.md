@@ -53,9 +53,11 @@ Keep the existing compile-time frontend. Make the graph verifier and planner usa
 
 ### 0.3 · Run a complete network on the GPU
 
+**Implementation update, December 17, 2026.** [The v0.3 development build](https://github.com/AIndian/zig-ml-compiler/commit/9b6d479) runs the shared graph on an RTX 5090 using full FP32 cuBLASLt products and separate GPU operations where necessary. The [CUDA guide](docs/CUDA.md) documents the opt-in API. The [report](benchmarks/V03.md) compares host and resident latency and links the transfer trace. The CPU remains the default. Automatic dispatch, tuning on additional GPUs and wider release qualification remain open.
+
 Use [NVIDIA CUDA](https://developer.nvidia.com/cuda/gpus) first because the development machine can test it. Keep CUDA opt-in. A normal CPU build must compile and run without GPU headers, libraries or drivers.
 
-1. **Bind and probe.** Add a proposed `-Dcuda=true` option in [build.zig](build.zig). Isolate CUDA Runtime and cuBLASLt calls behind a narrow Zig module. Check driver, device capability and supported algorithms. Convert failures into Zig errors with operator, shape and device context.
+1. **Bind and probe.** Use the `-Dcuda=true` option in [build.zig](build.zig). Isolate CUDA Runtime and cuBLASLt calls behind a narrow Zig module. Check driver, device capability and supported algorithms. Convert failures into Zig errors with operator, shape and device context.
 2. **Prepare once.** A prepared model owns weights and the selected algorithms. A request owns its stream, temporary buffers and completion event. Upload immutable weights once. Budget workspace before launch, reuse buffers between completed requests, and release partially created resources on every error path.
 3. **Compute correctly.** Start with full FP32 multiplication and accumulation. Use cuBLASLt for general matrix multiplication. Disable reduced-precision shortcuts for this baseline. First validate plain products, then bias and ReLU.
 4. **Handle layout explicitly.** NVIDIA documents [restrictions on combined bias and activation for row-major output](https://docs.nvidia.com/cuda/cublas/index.html#cublasltmatmul). Test a column-major view of the same bytes using `Yᵀ = WᵀXᵀ`. Its `N` rows correspond to the original output columns. Validate the bias axis on the rectangular fixture. If a fused algorithm is unavailable, run a separate device operation or choose the CPU before starting. Never omit the bias or activation.

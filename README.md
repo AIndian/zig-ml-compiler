@@ -1,7 +1,7 @@
 # zig-ml-compiler
 
-A Zig compiler for dense neural networks on the CPU. The v0.2 development
-build handles branching graphs, residual connections and multiple outputs.
+A Zig compiler for dense neural networks on CPUs and NVIDIA GPUs. The v0.3
+development build runs branching graphs, residual connections and multiple outputs.
 Compile a fixed model ahead of time or prepare a plan from runtime dimensions.
 Both paths use the same shape checks, fusion rules and memory planner.
 
@@ -10,13 +10,15 @@ Both paths use the same shape checks, fusion rules and memory planner.
 - [One-page overview (PDF)](docs/COMPILER.pdf) traces both predictions and maps the source files.
 - [Code walkthrough and glossary](docs/WALKTHROUGH.md) explains the Zig syntax, memory layout, tests and benchmark.
 - [Production roadmap](ROADMAP.md) sets out the CPU and GPU performance targets, CUDA implementation plan and release criteria.
+- [CUDA guide](docs/CUDA.md) explains GPU setup, memory ownership, execution and profiling.
+- [v0.3 measurements](benchmarks/V03.md) compare CPU and GPU latency, transfer costs, v0.2 and OxCaml.
 - [v0.2 measurements](benchmarks/V02.md) compare v0.1 and OxCaml on the same CPU, and measure the new residual paths.
 - [v0.1 test and benchmark report](benchmarks/RESULTS.md) compares the generated CPU kernel with an independent OxCaml implementation and links the raw measurements.
 
 ## Run the example
 
 Use [Zig 0.17.1](https://ziglang.org/download/#release-0.17.1). The project
-has no third-party dependencies.
+has no third-party dependencies for CPU inference.
 
 ```sh
 zig build run
@@ -95,6 +97,44 @@ For an unknown shape, use the prepared plan's length fields to size buffers.
 Pass `.{ .optimize = false }` to retain every declared operation.
 Run `zig build plan` to see both schedules and a fork with a shared product.
 
+## Run the same model on NVIDIA CUDA
+
+The CPU build needs only Zig. Use `-Dcuda=true` for the optional backend.
+The CUDA build loads libraries at runtime. Execution needs a CUDA 13 driver,
+the CUDA runtime, cuBLASLt and an NVIDIA GPU with compute capability 7.5
+or later. See the [CUDA guide](docs/CUDA.md) for library paths, diagnostics,
+request lifetimes and profiling.
+
+```sh
+zig build cuda-check -Dcuda=true
+zig build test -Dcuda=true
+zig build cuda-run -Dcuda=true
+zig build cuda-bench -Dcuda=true -Doptimize=fast
+```
+
+The first command compiles everything needed for CUDA without opening a device.
+The next three need a GPU. The [demo](src/cuda_demo.zig) returns the same
+`[7.5, -2.5]` predictions. The [benchmark](src/cuda_bench.zig) emits JSON
+for CPU, GPU with resident data, GPU including transfers, and queued work.
+
+To run the residual example above on the GPU, add this inside the same
+function. Prepare once and reuse the request for subsequent inputs.
+
+```zig
+var api = try ml.cuda.Api.open();
+defer api.close();
+var diagnostic: ml.cuda.Diagnostic = .{};
+var gpu = try ml.cuda.prepare(&api, Residual.plan, &params, .{}, &diagnostic);
+defer gpu.deinit();
+var request = try gpu.request(&diagnostic);
+defer request.deinit();
+try request.run(&x, &y);
+```
+
+Pass a runtime `plan` in place of `Residual.plan` to use a graph built from
+runtime dimensions. An explicit GPU request reports errors to the caller.
+The CPU entry points keep their original behavior.
+
 ## How the compiler works
 
 - [Graph verification](src/ir.zig) checks references and dimensions, rejects
@@ -127,6 +167,6 @@ independent interpreter. The [schedule tests](tests/schedule.zig) check invalid
 graphs and memory safety. Run `zig build graph-bench -Doptimize=fast` to time
 the new residual graph.
 
-The current backend accepts one two-dimensional, row-major `f32` input.
+Both backends accept one two-dimensional, row-major `f32` input.
 Matrix multiplication uses parameter weights. Add requires equal shapes.
-Model-file import, training and GPU execution remain future work.
+Model-file import, training and automatic device selection remain future work.
