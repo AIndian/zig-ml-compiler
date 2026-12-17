@@ -1,15 +1,16 @@
 # zig-ml-compiler
 
-A small ahead-of-time compiler for dense neural networks, written in Zig.
-Describe the model in Zig and supply weights and inputs at runtime. The compiler
-checks shapes, fuses operations, and plans temporary storage at compile time.
-Zig generates the native CPU code.
+A Zig compiler for dense neural networks on the CPU. The v0.2 development
+build handles branching graphs, residual connections and multiple outputs.
+Compile a fixed model ahead of time or prepare a plan from runtime dimensions.
+Both paths use the same shape checks, fusion rules and memory planner.
 
 ## Project guides
 
 - [One-page overview (PDF)](docs/COMPILER.pdf) traces both predictions and maps the source files.
 - [Code walkthrough and glossary](docs/WALKTHROUGH.md) explains the Zig syntax, memory layout, tests and benchmark.
 - [Production roadmap](ROADMAP.md) sets out the CPU and GPU performance targets, CUDA implementation plan and release criteria.
+- [v0.2 measurements](benchmarks/V02.md) compare v0.1 and OxCaml on the same CPU, and measure the new residual paths.
 - [v0.1 test and benchmark report](benchmarks/RESULTS.md) compares the generated CPU kernel with an independent OxCaml implementation and links the raw measurements.
 
 ## Run the example
@@ -20,6 +21,7 @@ has no third-party dependencies.
 ```sh
 zig build run
 zig build test
+zig build plan
 zig build bench -Doptimize=fast
 ```
 
@@ -54,14 +56,55 @@ Call `Model.run(&input, &params, &scratch, &output)` with flat, row-major
 weight matrix followed by its optional per-column bias in declaration order.
 Keep scratch and output separate from each other and both read-only arrays.
 
+## Compile a residual graph
+
+The input is tensor 0. Each node produces the next numbered tensor. This
+example returns `ReLU(XW + b) + X`. The skip connection reads the original
+input even after the matrix product has finished.
+
+```zig
+const graph: ml.Graph = .{
+    .input = .{ .rows = 2, .cols = 2 },
+    .nodes = &.{
+        .{ .matmul = .{ .src = 0, .weights = .{ .rows = 2, .cols = 2 } } },
+        .{ .bias = .{ .src = 1, .width = 2 } },
+        .{ .relu = 2 },
+        .{ .add = .{ .lhs = 3, .rhs = 0 } },
+    },
+    .outputs = &.{4},
+};
+const Residual = ml.compileGraph(graph, .{});
+```
+
+Inside a function returning `!void`, both paths can use the same buffers.
+
+```zig
+const x = [_]f32{ 1, 2, -3, 4 };
+const params = [_]f32{ 2, -1, -1, 1, 1, -2 };
+var scratch: [Residual.scratch_len]f32 = undefined;
+var y: [Residual.output_len]f32 = undefined;
+Residual.run(&x, &params, &scratch, &y);
+const plan = try ml.GraphPlan(8).init(graph, .{});
+try plan.run(&x, &params, &scratch, &y);
+// Both produce [2, 2, -3, 9].
+```
+
+`GraphPlan(8)` reserves space for up to eight nodes. Each call to `init`
+can take different dimensions, operators and dependencies within that limit.
+For an unknown shape, use the prepared plan's length fields to size buffers.
+Pass `.{ .optimize = false }` to retain every declared operation.
+Run `zig build plan` to see both schedules and a fork with a shared product.
+
 ## How the compiler works
 
-- [Planning](src/plan.zig) validates the shape of every matrix product and
-  bias. It combines each matrix product with its optional bias and ReLU.
-  Consecutive ReLUs collapse into one.
-- [Code generation](src/root.zig) specializes each kernel call at compile
-  time. Consecutive intermediate tensors occupy opposite ends of one scratch
-  buffer, so storage can be reused as soon as a layer finishes.
+- [Graph verification](src/ir.zig) checks references and dimensions, rejects
+  cycles and schedules producers before their consumers.
+- [Planning](src/plan.zig) removes unused operations, combines a product
+  with bias or ReLU only when safe, and assigns temporary memory through
+  each value's last read. Chains retain the two-ended scratch shortcut.
+- [CPU dispatch](src/backend.zig) specializes fixed plans or walks a prepared
+  plan at runtime. Parameters follow declaration order, including unused
+  nodes. Outputs are concatenated in the requested order.
 - [CPU execution](src/cpu.zig) processes columns in SIMD groups and handles
   remaining columns with a scalar loop. Each kernel stores its result after
   applying the fused operations. Inference requires no heap allocation.
@@ -79,6 +122,11 @@ independent 64-bit arithmetic. A mismatch prints the seed and saves the
 first failing value in `reference-failure.txt`. Run `zig build test` on the
 same revision and toolchain to repeat that sequence.
 
-The current scope is a linear chain of static, two-dimensional `f32` layers.
-Branching graphs, model-file import, training, and GPU execution are outside
-this first version.
+The [graph tests](tests/graph.zig) check four execution modes against an
+independent interpreter. The [schedule tests](tests/schedule.zig) check invalid
+graphs and memory safety. Run `zig build graph-bench -Doptimize=fast` to time
+the new residual graph.
+
+The current backend accepts one two-dimensional, row-major `f32` input.
+Matrix multiplication uses parameter weights. Add requires equal shapes.
+Model-file import, training and GPU execution remain future work.

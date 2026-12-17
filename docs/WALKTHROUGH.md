@@ -2,13 +2,13 @@
 
 [One-page PDF](COMPILER.pdf) · [Roadmap](../ROADMAP.md) · [Zig notation](#reading-zig) · [Roadmap glossary](#roadmap-glossary)
 
-Start with [the example](../src/main.zig). It takes two rows of numbers and predicts **7.5** for the first and **−2.5** for the second. This guide traces every operation, then explains how the compiler avoids storing unnecessary results. Source ranges refer to [the v0.1 implementation](https://github.com/AIndian/zig-ml-compiler/tree/f80e390).
+Start with [the example](../src/main.zig). It takes two rows of numbers and predicts **7.5** for the first and **−2.5** for the second. This guide traces every operation, then explains how the compiler avoids storing unnecessary results. Source ranges refer to [the v0.2 development build](https://github.com/AIndian/zig-ml-compiler/tree/5e5629a).
 
 ## What gets compiled?
 
 **Machine learning (ML)** uses parameters learned from data to make predictions. A **model** specifies the calculations and parameters. **Training** adjusts those parameters. **Inference** uses fixed parameters on new inputs. This repository demonstrates inference with hand-picked parameters, so you can check it with pencil and paper.
 
-A **compiler** translates a description into something a machine can execute. Here you express the model with Zig data structures. During the build, `ml.compile` checks that description and returns a new Zig type with a specialized `run` function. Zig builds the function into native machine instructions. This is **ahead-of-time (AOT)** compilation. You can change the input and weight values at runtime. Changing dimensions or operators requires rebuilding.
+A **compiler** translates a description into something a machine can execute. Here you express the model with Zig data structures. During the build, `ml.compile` checks that description and returns a new Zig type with a specialized `run` function. Zig builds the function into native machine instructions. This is **ahead-of-time (AOT)** compilation. You can change the input and weight values at runtime. For this static API, changing dimensions or operators requires rebuilding. The runtime API can instead verify and prepare another schedule in the same process.
 
 | When | Path through the source | What you get |
 | --- | --- | --- |
@@ -51,42 +51,58 @@ The four arrays total **100 bytes** of numeric data. The demo prints only the 24
 
 ## 2. Turn operations into an execution plan
 
-[`src/plan.zig`](../src/plan.zig) describes what each operation means and decides what work must actually run. An **operator** is a requested calculation. A **graph** records how results feed later calculations. This graph is a chain with exactly one next consumer for each intermediate. **Lowering** converts the higher-level operations into a simpler list of executable steps.
+A **graph** describes how calculations depend on one another. Each calculation is a **node**. An **edge** connects a result to its reader. A directed acyclic graph (DAG) allows branches and joins as long as no result depends on itself. The compiler's **intermediate representation** (IR) is the set of Zig types that describe these relationships.
 
-| Source | What it does | Why it matters |
+The original [`compile` function](../src/root.zig#L16-L21) accepts a chain. [`lower`](../src/plan.zig#L16-L32) turns each operation into a node reading the previous value. It keeps the older grammar, including the rule that bias must immediately follow a product. [`compileGraph`](../src/root.zig#L24-L29) accepts explicit edges. Both use [`GraphPlan`](../src/plan.zig#L36).
+
+| Stage | What the code does | Why it matters |
 | --- | --- | --- |
-| [4–13](../src/plan.zig#L4-L13) · `Shape.elements` | Rejects zero dimensions, checks multiplication and computes rows × columns. | A wrapped size could make a buffer too small. |
-| [16–20](../src/plan.zig#L16-L20) · `Op` | A tagged union holds exactly one choice. `matmul` carries a weight shape, `bias` a width, `relu` no data. | The tag tells the planner how to interpret each entry. |
-| [22–37](../src/plan.zig#L22-L37) · `Kernel` and `Plan` | Each kernel stores the inner width `k`, output width `n`, parameter offset and two flags. A plan reserves at most one slot per operator and tracks occupied slots and buffer sizes. | A **kernel** is one computation routine. An **offset** is its starting index. Flags say which optional steps it includes. |
-| [40–43](../src/plan.zig#L40-L43) · `checkedLen` | Rejects element counts above the largest addressable byte count divided by four. | An element count might fit in an integer even if its byte count overflows. |
-| [45–71](../src/plan.zig#L45-L71) · `lower` and `.matmul` | Starts at the input shape. Requires the incoming width to equal the weight row count. Records the current parameter position, reserves the weights, updates scratch and advances the shape. | Matrix multiplication needs matching inner dimensions. Each output row has the weight matrix's column count. |
-| [72–79](../src/plan.zig#L72-L79) · `.bias` | Checks for an immediately preceding product, verifies the bias width, sets a flag and reserves parameters. | Adding a bias after ReLU can change the answer. For example, `ReLU(−2) + 1 = 1` while `ReLU(−2 + 1) = 0`. |
-| [80–88](../src/plan.zig#L80-L88) · `.relu` and return | Marks the most recent kernel and rejects a missing product or empty graph. | ReLU is **idempotent**, meaning a second application gives the same result. One flag covers repeated applications. |
+| [Graph definition](../src/ir.zig#L24-L61) | Tensor 0 is the input. Tensor `i + 1` comes from `nodes[i]`. A product, bias or ReLU reads one tensor. Add reads two with identical shapes. | IDs stay stable when the order changes. A node may refer to a producer declared later. |
+| [Validation](../src/ir.zig#L67) | Check the node limit, input shape, references, type, layout and parameter lengths. A buffer must fit in addressable bytes. | Invalid nodes fail even if optimization would have removed them. |
+| [Shape inference](../src/ir.zig#L99) | Schedule nodes once their inputs have known sizes. If a pass makes no progress, report a cycle. Assign each requested output an offset in the result buffer. | Each producer runs before its readers. The caller selects the output order. |
+| [Reachability](../src/plan.zig#L72) | Trace dependencies backwards from outputs. Count readers of retained values. | Unused operations disappear. Their parameters keep their declared positions so the optimized and unoptimized plans take the same weights. |
+| [Fusion](../src/backend.zig#L23) | Combine a product with a following bias or ReLU only when the intermediate has one consumer and is not exported. | This avoids extra stores. Bias cannot move across ReLU because it may change the answer. |
+| [Lifetime analysis](../src/plan.zig#L113) | Walk the final schedule to find the last kernel that reads each tensor. | Storage can be reused once that reader finishes. |
 
-**Fusion** combines operations into a single kernel. The first kernel performs the product, bias and activation before writing the hidden result. The second computes the final product and bias. This saves separate reads and writes for each step.
+Choose at least one output and list each ID only once. The compiler concatenates results in the requested order. A graph can return its input by including ID 0. For example, a graph with no operations and `outputs = &.{0}` simply copies its input.
 
-The plan starts the first matrix at index 0 and its bias at 6. The second matrix starts at 9 and its bias at 12. A shape error, empty dimension, invalid operator order or size overflow stops compilation through `@compileError`. The compiler checks lengths, but the caller still has to pack values in the correct order.
+The demo's first product starts at parameter index 0 and its bias at 6. The second product starts at 9 and its bias at 12. A **kernel** is a compute routine. Five operations become two kernels. ReLU is **idempotent**, meaning a second application leaves the result unchanged.
 
 ## 3. Generate the calls and reuse memory
 
-[`src/root.zig`](../src/root.zig) is the public entry point. A **module** is a named unit of Zig code. Its **API**, or application programming interface, is what another program can call.
+[`backend.zig`](../src/backend.zig) maps each step's input and result IDs to slots in the input, scratch or output buffers. [`apply`](../src/backend.zig#L73) selects the numerical routine. The kernel writes an exported result directly to its output slot. If the caller requests the input too, [`exportInput`](../src/backend.zig#L98) copies it to the designated range.
 
-1. [Lines 1–14](../src/root.zig#L1-L14) import the standard library, planner and CPU code, expose `Shape` and `Op`, and call `lower`. `compile` returns a type, which lets the caller refer to `Model.run` and its buffer sizes.
-2. [Lines 15–21](../src/root.zig#L15-L21) publish `kernel_count`, `output_shape`, `input_len`, `output_len`, `param_len` and `scratch_len`. All lengths count elements. Array lengths in the function signature let Zig reject a caller's wrong-sized array.
-3. [Lines 23–26](../src/root.zig#L23-L26) implement `temp`. Even intermediate indices start at offset zero. Odd indices end at the end of scratch. A value is **live** until its last reader finishes. The planner reserves enough space for the largest neighboring pair of live intermediates.
-4. [Lines 28–47](../src/root.zig#L28-L47) use `inline for` to generate one call per planned layer. The first reads the original input. The last writes the final output. Other calls use `temp`. The weight and optional bias ranges point directly into `params`. With bias disabled the argument is `void`, so no bias buffer is needed.
+- **Static execution.** [`specialize`](../src/backend.zig#L109) returns a type with `plan`, `kernel_count` and the four buffer lengths. The generated `run` expands the schedule with `inline for`. For one output, `output_shape` is its matrix shape. For multiple outputs it is `null`. Read each requested tensor's shape and `output_offset` from `Model.plan.tensors[id]`.
+- **Runtime execution.** `try ml.GraphPlan(32).init(graph, .{})` verifies a graph of up to 32 nodes and returns a self-contained plan. The caller can discard the node list after planning. Size the buffers using the length fields. Call `try plan.run(input, params, scratch, output)`. [Runtime checks](../src/plan.zig#L179) verify exact input, parameter and output lengths, minimum scratch length and overlap before writing. Reuse a plan for new data with the same shape. Prepare a new plan if dimensions change.
+- **Limits.** Plan memory scales with the chosen capacity, separately from inference scratch. Choose a realistic bound, especially for stack storage. Forward-reference scheduling and storage allocation can each take quadratic time in the worst case. The backend supports one external input, CPU execution and two-dimensional row-major `f32` tensors. CUDA, half precision and column-major storage return errors.
 
-**Example of reuse.** For intermediate sizes 3, 1 and 2, the largest adjacent pair is `3 + 1 = 4`. The first occupies indices 0–2, the second occupies 3, and the third reuses 0–1. A single-layer model uses zero scratch. A branch that needs the first result again would invalidate this rule. That is why the [roadmap](../ROADMAP.md) introduces last-use analysis before supporting branches.
+### Reading the plan dump
 
-**Caller rule.** Scratch and output must each occupy memory separate from the input, parameters and each other. If two references point to overlapping storage, they **alias**. A write can then destroy values still needed by the computation.
+Run `zig build plan`. [`inspect.zig`](../src/inspect.zig) prints the following schedules using [`dump`](../src/backend.zig#L133). Offsets count floats starting at zero. `live_through` is inclusive and names the last internal use, or the producing step when there is no later reader. Exported results remain available to the caller.
+
+**Residual.** In `Y = ReLU(XW + b) + X`, the input skips ahead to the final addition. On two rows of two values, the unoptimized plan needs four steps and eight temporary floats. The optimized plan needs two steps and four floats. With the [test inputs](../tests/graph.zig), the output is `[2, 2, -3, 9]`. The negative value survives because the last addition happens after ReLU.
+
+**Fork.** In `H = XW` and `Y = ReLU(H + b) + HW2`, two branches need the raw product H. Changing H in place would corrupt the second branch. The planner leaves the product unfused. The test produces `[4, -1, 11, -22]`.
+
+| Step | Result | Destination | Last internal use |
+| ---: | --- | --- | ---: |
+| 0 | `H = XW` | scratch 0–3 | 3 |
+| 1 | `H + b` | scratch 4–7 | 2 |
+| 2 | `ReLU(H + b)` | scratch 8–11 | 4 |
+| 3 | `HW2` | scratch 4–7 | 4 |
+| 4 | Sum of both branches | output 0–3 | 4 |
+
+[The allocator](../src/plan.zig#L133) reuses indices 4–7 at step 3 because the bias result's last reader finished at step 2. It must keep 0–3 through step 3. For a chain it alternates between opposite ends of a buffer sized to the largest sum of neighboring intermediate lengths. A single fused layer needs no scratch.
+
+**Caller rule.** Writable scratch and output must be separate from each other and both read-only arrays. Overlapping storage is called **aliasing**. The static API relies on this contract. The runtime API returns `OverlappingBuffers` for conflicts.
 
 ## 4. Execute a layer on the CPU
 
 [`src/cpu.zig`](../src/cpu.zig) contains the numerical routine. A **CPU** is the central processing unit. **SIMD** means single instruction, multiple data. It can perform the same arithmetic on several numbers together. Each position in a vector is called a **lane**. A **scalar** is one number.
 
-- [Lines 1–18](../src/cpu.zig#L1-L18) choose a suggested vector width for the compilation target, with a fallback of four. `m` is the number of input rows, `k` the number of features being summed and `n` the output width. `[m,k] × [k,n]` produces `[m,n]`. `full_cols = n − n % lanes` counts columns covered by complete vectors.
-- [Lines 20–33](../src/cpu.zig#L20-L33) select an input row and output row. Each step repeats one input value across all lanes, loads neighboring weights from row `p` and accumulates products. Each lane computes one output column. Bias and ReLU run before a single store. Consecutive weights sit next to each other in memory.
-- [Lines 35–43](../src/cpu.zig#L35-L43) handle the **tail**, any columns left after full vectors. With four lanes and eleven outputs, two groups cover eight columns and three scalar steps finish the row. The small demo may use only this scalar loop.
+- [Lines 1–33](../src/cpu.zig#L1-L33) choose a suggested vector width for the compilation target, with a fallback of four. `m` is the number of input rows, `k` the number of features being summed and `n` the output width. `[m,k] × [k,n]` produces `[m,n]`. `full_cols = n − n % lanes` counts columns covered by complete vectors.
+- [Lines 35–48](../src/cpu.zig#L35-L48) select an input row and output row. Each step repeats one input value across all lanes, loads neighboring weights from row `p` and accumulates products. Each lane computes one output column. Bias and ReLU run before a single store. Consecutive weights sit next to each other in memory.
+- [Lines 50–58](../src/cpu.zig#L50-L58) handle the **tail**, any columns left after full vectors. With four lanes and eleven outputs, two groups cover eight columns and three scalar steps finish the row. The small demo may use only this scalar loop.
 
 ## 5. Read the benchmark and tests
 
@@ -104,25 +120,29 @@ A **checksum** is a quick summary. Swapping two predictions preserves their sum,
 
 | Test location | What a failure could mean |
 | --- | --- |
-| [plan.zig 90](../src/plan.zig#L90) | Empty dimensions, incompatible shapes or oversized buffers escaped validation. |
-| [plan.zig 102](../src/plan.zig#L102) | The planner accepted an empty graph, a missing product, repeated bias or bias after ReLU. |
-| [root.zig 49](../src/root.zig#L49) | A single fused layer consumed scratch, mishandled duplicate ReLU or produced the wrong values. |
-| [root.zig 64](../src/root.zig#L64) | Alternating buffers, parameter offsets or a second call using the same scratch produced stale results. |
-| [root.zig 86](../src/root.zig#L86) | A wider layer late in a two-row network needed more live storage than planned. |
-| [cpu.zig 45](../src/cpu.zig#L45) | A narrow, full-vector or mixed-width product differed from simple scalar loops for one of four bias/activation combinations. |
-| [cpu.zig 76](../src/cpu.zig#L76) | Adding bias too early lost it during cancellation. In `f32`, adding 1 to `10²⁰` can round away. Summing `10²⁰` and `−10²⁰` first preserves the later bias of 1. |
-| [plan.zig 112](../src/plan.zig#L112) | The compiler missed an empty dimension or incompatible inner width across 128 seeded trials. |
+| [plan.zig 200](../src/plan.zig#L200) | Empty dimensions, incompatible shapes or oversized buffers escaped validation. |
+| [plan.zig 212](../src/plan.zig#L212) | The chain frontend accepted an empty operation list, a missing product, repeated bias or bias after ReLU. |
+| [root.zig 31](../src/root.zig#L31) | A single fused layer consumed scratch, mishandled duplicate ReLU or produced the wrong values. |
+| [root.zig 46](../src/root.zig#L46) | Alternating buffers, parameter offsets or a second call using the same scratch produced stale results. |
+| [root.zig 68](../src/root.zig#L68) | A wider layer late in a two-row network needed more live storage than planned. |
+| [cpu.zig 60](../src/cpu.zig#L60) | A narrow, full-vector or mixed-width product differed from simple scalar loops for one of four bias/activation combinations. |
+| [cpu.zig 91](../src/cpu.zig#L91) | Adding bias too early lost it during cancellation. In `f32`, adding 1 to `10²⁰` can round away. Summing `10²⁰` and `−10²⁰` first preserves the later bias of 1. |
+| [plan.zig 222](../src/plan.zig#L222) | The compiler missed an empty dimension or incompatible inner width across 128 seeded trials. |
 | [reference.zig 46](../tests/reference.zig#L46) | A hand-computed 3×5×7 layer was wrong, or its first output failed to expose deliberately reversed bias. |
 | [reference.zig 96](../tests/reference.zig#L96) | The compiled result diverged from independent, unfused 64-bit calculations on a generated graph. |
 
 The [reference interpreter](../tests/reference.zig#L6-L39) alternates two arrays and executes one operator at a time. It consumes the parameter stream directly so a planner offset error does not propagate into the expected answer. [The comparison](../tests/reference.zig#L41-L44) allows a small absolute error near zero and a relative error that grows with the expected magnitude. [The generator](../tests/reference.zig#L80-L95) uses a repeatable seed and records any numerical mismatch in `reference-failure.txt`.
 
+[Graph tests](../tests/graph.zig) retain every tensor independently in 64-bit precision. They check the residual and fork against hand calculations. Another 300 seeded cases exercise static and runtime plans with optimization enabled and disabled. Guard values before and after scratch detect out-of-bounds writes. [Schedule tests](../tests/schedule.zig) cover malformed graphs, exported values, dead nodes, runtime buffer checks and 128 additional generated DAGs. The last test scans future reads independently and rejects overlap between live tensors.
+
+[The residual benchmark](../src/graph_bench.zig) times two static schedules and the optimized runtime executor after planning. It checks every prediction against exact integer arithmetic and prints one JSON object per variant. The Linux driver rotates their order between processes. See the [v0.2 report](../benchmarks/V02.md) for the protocol.
+
 ## 6. Build and repository files
 
 | File | Why it exists |
 | --- | --- |
-| [build.zig](../build.zig) | Zig's build instructions. Lines 1–10 select the target machine and optimization setting and expose `ml`. Lines 12–23 run the compiler tests and independent reference tests. Lines 25–35 create and install `ml-demo`. Lines 37–49 create `ml-bench`, pass arguments through and optionally install the binary. Both programs import the same module. |
-| [build.zig.zon](../build.zig.zon) | Package metadata in Zig Object Notation. It sets the name, version `0.0.1`, minimum Zig version, stable package identity (fingerprint) and included paths. The package list controls Zig distribution, independently of what Git tracks. |
+| [build.zig](../build.zig) | Defines the shared `ml` module and four test roots. The program list wires `run`, `plan`, `bench` and `graph-bench`. Steps ending in `-bin` install benchmark executables for repeated measurement. |
+| [build.zig.zon](../build.zig.zon) | Package metadata in Zig Object Notation. It sets the name, version `0.2.0-dev`, minimum Zig version, stable package identity (fingerprint) and included paths. The package list controls Zig distribution, independently of what Git tracks. |
 | [.zigversion](../.zigversion) | Records `0.17.1` for developers and version managers. It does not install Zig. |
 | [.gitignore](../.gitignore) | Keeps the two possible local compiler cache directories, `zig-out/` build products and the local `.tools/` installation out of Git. A cache stores reusable results to speed up later builds. |
 | [.gitattributes](../.gitattributes) | Git detects text and uses LF (line feed) endings. This reduces Windows and Linux line-ending differences. |
@@ -131,7 +151,8 @@ The [reference interpreter](../tests/reference.zig#L6-L39) alternates two arrays
 | [benchmarks/collect.py](../benchmarks/collect.py) | A Linux driver that builds executables, rotates process order, records memory and checks FP32 results against exact integer arithmetic. |
 | [benchmarks/ox_dense.ml](../benchmarks/ox_dense.ml) | An independent eight-lane OxCaml implementation of the 16×128×128 case for comparison. |
 | [benchmarks/clock.c](../benchmarks/clock.c) | Exposes the monotonic system clock to OxCaml and aborts if a required SIMD instruction fails to lower. |
-| [benchmarks/RESULTS.md](../benchmarks/RESULTS.md) and [raw JSON](../benchmarks/v0.1-linux.json) | Describe the experiment and preserve each timing observation for analysis. |
+| [benchmarks/RESULTS.md](../benchmarks/RESULTS.md) and [raw JSON](../benchmarks/v0.1-linux.json) | Preserve the historical v0.1 experiment. |
+| [benchmarks/V02.md](../benchmarks/V02.md), [dense samples](../benchmarks/v0.2-linux.json) and [residual samples](../benchmarks/v0.2-residual.json) | Compare v0.2 with v0.1 and OxCaml under the same conditions, then measure the impact of graph optimization. |
 | [README.md](../README.md) | Quick start, model declaration and current scope. |
 | [ROADMAP.md](../ROADMAP.md) | Proposed milestones, benchmarks, tests and release decisions. |
 | [docs/COMPILER.pdf](COMPILER.pdf) | A printable one-page explanation of the demo and file map. |
@@ -146,7 +167,7 @@ zig build test
 zig build bench -Doptimize=fast
 ```
 
-The first command installs the demo into `zig-out/bin`. The next runs it, the third checks the ten test blocks, and the last times an optimized executable. The build **target** selects the system and processor. The **optimization mode** controls how aggressively Zig optimizes the generated instructions. Run debug tests as well as optimized tests.
+The first command installs the demo into `zig-out/bin`. The next runs it, the third checks all 19 test blocks, and the last times an optimized executable. The build **target** selects the system and processor. The **optimization mode** controls how aggressively Zig optimizes the generated instructions. Run debug tests as well as optimized tests.
 
 ## Reading Zig
 
@@ -175,7 +196,7 @@ These are the main idioms used here. The [Zig 0.17.1 language reference](https:/
 
 ## Roadmap glossary
 
-The following terms describe proposed work. The current implementation executes on the CPU.
+These terms cover the graph implementation and proposed work. The current implementation executes on the CPU.
 
 | Term | Plain meaning |
 | --- | --- |

@@ -39,9 +39,9 @@ These are proposed milestones and acceptance thresholds. No calendar dates or pe
 
 ### 0.2 · Separate model meaning from execution
 
-Today [compile](src/root.zig#L11) directly calls `cpu.matmul` through its generated `run` method. Introduce three explicit stages behind the same API.
+**Implementation update, December 16, 2026.** [The v0.2 development build](https://github.com/AIndian/zig-ml-compiler/commit/5e5629a) implements the CPU graph path and passes the residual and shared-value exit tests. See the [walkthrough](docs/WALKTHROUGH.md#2-turn-operations-into-an-execution-plan) and [paired benchmark report](benchmarks/V02.md). Runtime planning has a caller-selected limit on the number of nodes. The current executor accepts one input and one or more outputs. GPU placement and host/device transfers belong to 0.3.
 
-| Stage | Proposed Zig component | Responsibility |
+| Stage | Zig component | Responsibility |
 | --- | --- | --- |
 | Graph | `src/ir.zig` | Give each tensor a stable ID, shape, type, layout and producer. Represent dependencies and outputs explicitly. Reject cycles, invalid dimensions and arithmetic overflow. |
 | Optimization | `src/plan.zig` | Infer shapes, discard unused results, combine safe operations and compute each value's last use. Preserve an intermediate if a second consumer needs it. |
