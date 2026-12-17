@@ -33,6 +33,9 @@ pub fn prepare(api: *const Api, plan: anytype, params: []const f32, options: Opt
     };
     errdefer model.deinit();
     d.operation = "prepare";
+    // Initialize this device's primary context before cuBLASLt queries it.
+    // cudaGetDevice and capability queries alone can leave it uninitialized.
+    try d.runtime(api.cudaSetDevice(model.info.device));
     try d.lt(api.cublasLtCreate(&model.lt));
     model.weights = try d.allocate(api, model.weights_bytes);
     if (model.weights != null) {

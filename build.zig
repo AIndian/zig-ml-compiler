@@ -30,13 +30,15 @@ pub fn build(b: *std.Build) void {
     // the CUDA executables require a driver and a real GPU at run time.
     const check = if (cuda) b.step("cuda-check", "Compile CUDA tests, demo and benchmarks without running them") else null;
     if (check) |compile_only| {
-        const suite = b.addTest(.{ .root_module = b.createModule(.{
+        const suite = b.addTest(.{ .name = "cuda-tests", .root_module = b.createModule(.{
             .root_source_file = b.path("tests/cuda.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "ml", .module = ml }},
         }) });
         compile_only.dependOn(&suite.step);
+        b.step("cuda-test-bin", "Install the GPU test binary for Compute Sanitizer")
+            .dependOn(&b.addInstallArtifact(suite, .{ .dest_dir = .{ .override = .bin } }).step);
         const gpu_tests = b.step("cuda-test", "Run CUDA integration tests on a real device");
         gpu_tests.dependOn(&b.addRunArtifact(suite).step);
         tests.dependOn(gpu_tests);
