@@ -32,3 +32,6 @@ jobs:
         run: zig build graph-bench -Doptimize=fast > /dev/null
       - name: Compile optional CUDA backend without GPU libraries
         run: zig build cuda-check -Dcuda=true
+      - name: Compile the Linux BLAS comparison
+        if: runner.os == 'Linux'
+        run: zig build blas-bench-bin

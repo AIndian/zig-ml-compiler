@@ -1,0 +1,27 @@
+// Narrow a contiguous activation into request-owned storage.
+.version 8.0
+.target sm_75
+.address_size 64
+.visible .entry narrow(.param .u64 src, .param .u64 dst, .param .u32 count)
+{
+    .reg .u32 %r<5>;
+    .reg .u64 %d<4>;
+    .reg .f32 %f;
+    .reg .b16 %h;
+    .reg .pred %p;
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [count];
+    setp.ge.u32 %p, %r3, %r4;
+    @%p ret;
+    ld.param.u64 %d0, [src];
+    ld.param.u64 %d1, [dst];
+    mad.wide.u32 %d2, %r3, 4, %d0;
+    mad.wide.u32 %d3, %r3, 2, %d1;
+    ld.global.f32 %f, [%d2];
+    cvt.rn.f16.f32 %h, %f;
+    st.global.b16 [%d3], %h;
+    ret;
+}

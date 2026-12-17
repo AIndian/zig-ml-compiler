@@ -104,6 +104,7 @@ fn measure(comptime shape: [3]usize, shift: usize, api: *cuda.Api, open_ns: u64,
         // Warm up with 20 calls, then measure 1,000 calls. The wall interval
         // includes event submission and completion, but excludes elapsedNs().
         for (0..warmups + count) |sample| {
+            if (sample == warmups) try @import("bench_reference.zig").poison(&req, output);
             const before = clock.now(io);
             if (mode == .cpu) {
                 std.mem.doNotOptimizeAway(input);
@@ -164,34 +165,5 @@ fn measure(comptime shape: [3]usize, shift: usize, api: *cuda.Api, open_ns: u64,
     try w.writeByte('\n');
 }
 
-// Input rows repeat after 31 rows and weights and biases after 17 columns.
-// Compute one whole period in integer units of 1/1024, then check every cell.
-const Period = [31][17]f32;
-fn reference(k: usize, n: usize) Period {
-    var expected: Period = undefined;
-    for (&expected, 0..) |*row, r| {
-        for (row, 0..) |*value, c| {
-            var sum = (@as(i32, @intCast((k * n + c) % 17)) - 8) * 16;
-            for (0..k) |p| {
-                const x = @as(i32, @intCast((r * k + p) % 31)) - 15;
-                const weight = @as(i32, @intCast((p * n + c) % 17)) - 8;
-                sum += x * weight;
-            }
-            value.* = @as(f32, @floatFromInt(@max(sum, 0))) / 1024;
-        }
-    }
-    return expected;
-}
-
-fn verify(output: []const f32, n: usize, expected: *const Period) !f64 {
-    var checksum: f64 = 0;
-    for (output, 0..) |value, i| {
-        const target = expected[(i / n) % 31][(i % n) % 17];
-        if (value != target) {
-            std.debug.print("Output {d}: got {d}, expected {d}\n", .{ i, value, target });
-            return error.OutputMismatch;
-        }
-        checksum += value;
-    }
-    return checksum;
-}
+const reference = @import("bench_reference.zig").reference;
+const verify = @import("bench_reference.zig").verify;

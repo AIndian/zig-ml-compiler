@@ -24,7 +24,9 @@ pub fn Request(comptime Model: type) type {
         input: Handle = null,
         output: Handle = null,
         scratch: Handle = null,
+        cast_buffer: Handle = null,
         workspace: Handle = null,
+        graph_exec: Handle = null,
         buffer_bytes: usize,
         state: enum { idle, recording, completed, failed } = .idle,
         input_ready: bool = false,
@@ -37,7 +39,7 @@ pub fn Request(comptime Model: type) type {
             try d.runtime(api.cudaGetDevice(&device));
             if (device != model.info.device) return error.WrongDevice;
             const p = &model.plan;
-            const sizes = [_]usize{ p.input_len * 4, p.output_len * 4, p.scratch_len * 4, model.workspace_bytes };
+            const sizes = [_]usize{ p.input_len * 4, p.output_len * 4, p.scratch_len * 4, model.workspace_bytes, model.cast_bytes };
             var total: usize = 0;
             for (sizes) |bytes| total = try std.math.add(usize, total, bytes);
             var req: Self = .{ .model = model, .api = api, .diagnostic = d, .buffer_bytes = total };
@@ -49,13 +51,15 @@ pub fn Request(comptime Model: type) type {
             req.output = try d.allocate(api, sizes[1]);
             req.scratch = try d.allocate(api, sizes[2]);
             req.workspace = try d.allocate(api, sizes[3]);
+            req.cast_buffer = try d.allocate(api, sizes[4]);
             return req;
         }
 
         pub fn deinit(self: *Self) void {
             const api = self.api;
             if (self.stream) |s| _ = api.cudaStreamSynchronize(s);
-            for ([_]Handle{ self.workspace, self.scratch, self.output, self.input }) |ptr| {
+            if (self.graph_exec) |exec| _ = api.graphs.?.cudaGraphExecDestroy(exec);
+            for ([_]Handle{ self.cast_buffer, self.workspace, self.scratch, self.output, self.input }) |ptr| {
                 if (ptr) |p| _ = api.cudaFree(p);
             }
             if (self.done) |e| _ = api.cudaEventDestroy(e);
@@ -152,6 +156,57 @@ pub fn Request(comptime Model: type) type {
             self.output_ready = true;
         }
 
+        /// Capture only resident operations, outside a timed group. Uploads
+        /// can change values without changing the addresses in this graph.
+        /// Each request owns its executable until deinit. Repeated calls reuse it.
+        pub fn capture(self: *Self) !void {
+            try self.ready();
+            if (!self.input_ready) return error.InputNotReady;
+            if (self.graph_exec != null) return;
+            const graphs = self.api.graphs orelse return error.CudaGraphsUnavailable;
+            const d = self.diagnostic;
+            self.state = .idle;
+            self.output_ready = false;
+            // Force lazy library initialization to finish before capture.
+            {
+                errdefer self.abort();
+                try self.dispatch(self.input, self.output);
+                try d.runtime(self.api.cudaStreamSynchronize(self.stream));
+            }
+
+            d.* = .{ .device = self.model.info.device, .operation = "capture" };
+            var graph: Handle = null;
+            defer if (graph) |g| {
+                _ = graphs.cudaGraphDestroy(g);
+            };
+            try d.runtime(graphs.cudaStreamBeginCapture(self.stream, abi.cudaStreamCaptureModeThreadLocal));
+            // A failed dispatch can still produce a partial graph. Always
+            // end capture before synchronizing or releasing this stream.
+            self.dispatch(self.input, self.output) catch |err| {
+                _ = graphs.cudaStreamEndCapture(self.stream, &graph);
+                return err;
+            };
+            d.* = .{ .device = self.model.info.device, .operation = "capture" };
+            try d.runtime(graphs.cudaStreamEndCapture(self.stream, &graph));
+            if (graph == null) return error.InvalidCapture;
+            var exec: Handle = null;
+            errdefer if (exec) |e| {
+                _ = graphs.cudaGraphExecDestroy(e);
+            };
+            try d.runtime(graphs.cudaGraphInstantiate(&exec, graph, 0));
+            self.graph_exec = exec orelse return error.InvalidCapture;
+        }
+
+        /// Launch the captured sequence once on this request's stream.
+        pub fn enqueueReplay(self: *Self) !void {
+            if (self.state != .recording) return error.NotRecording;
+            errdefer self.abort();
+            const exec = self.graph_exec orelse return error.GraphNotCaptured;
+            self.diagnostic.* = .{ .device = self.model.info.device, .operation = "replay" };
+            try self.diagnostic.runtime(self.api.graphs.?.cudaGraphLaunch(exec, self.stream));
+            self.output_ready = true;
+        }
+
         /// Use caller-owned, disjoint CUDA allocations. The caller establishes
         /// readiness before begin() and may consume output after finish().
         pub fn enqueueDevice(self: *Self, input: DeviceBuffer, output: DeviceBuffer) !void {
@@ -189,7 +244,13 @@ pub fn Request(comptime Model: type) type {
                 const dst = self.tensor(step.result, x, y);
                 if (step.kind == .matmul) {
                     const g = &model.products[i];
-                    try g.launch(self.api, d, model.lt, self.stream, self.workspace, ctx.offset(model.weights, step.weights.?), src, dst);
+                    if (model.precision == .fp16) {
+                        var input = src;
+                        var count: u32 = @intCast(p.tensors[step.lhs].len);
+                        const args = [_]Handle{ @ptrCast(&input), @ptrCast(&self.cast_buffer), &count };
+                        try d.driver(self.api.cuLaunchKernel(model.cast_fn, (count - 1) / 256 + 1, 1, 1, 256, 1, 1, 0, self.stream, &args, null));
+                    }
+                    try g.launch(self.api, d, model.lt, self.stream, self.workspace, ctx.offset(model.weights, step.weights.?), self.cast_buffer orelse src, dst);
                     if (g.fused or (step.bias == null and !step.relu)) continue;
                 }
                 const count = p.slots[step.result].len;

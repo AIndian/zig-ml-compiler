@@ -1,0 +1,165 @@
+//! Whole-graph dispatch for fixed FP32 models with host inputs and outputs.
+//! The caller explicitly supplies a calibration input outside inference.
+//! Cache entries are local to one compiled model type and CUDA configuration.
+const std = @import("std");
+const cuda = @import("../cuda.zig");
+const ctx = @import("context.zig");
+const clock = std.Io.Clock.awake;
+
+pub const Options = struct {
+    workspace_limit: usize = 8 * 1024 * 1024,
+    /// Bound explicit model and request allocations, excluding driver state.
+    device_limit: usize = std.math.maxInt(usize),
+};
+
+pub const Decision = struct {
+    device: enum { cpu, cuda } = .cpu,
+    reason: enum { unknown, unavailable, memory, measured, invalid_output } = .unknown,
+    cache_hit: bool = false,
+    cpu_ns: u64 = 0,
+    cuda_ns: u64 = 0,
+};
+
+pub fn Auto(comptime Model: type) type {
+    return struct {
+        const Self = @This();
+        const Gpu = cuda.Prepared(@TypeOf(Model.plan));
+        const Request = @import("request.zig").Request(Gpu);
+        const Input = [Model.input_len]f32;
+        const Params = [Model.param_len]f32;
+        const Output = [Model.output_len]f32;
+        const Scratch = [Model.scratch_len]f32;
+        const Key = struct { info: ctx.Info, options: Options };
+        pub const Cache = struct {
+            pub const compiled_model = Model;
+            key: ?Key = null,
+            decision: Decision = .{},
+
+            pub fn clear(self: *Cache) void {
+                self.* = .{};
+            }
+        };
+
+        params: *const Params = undefined,
+        decision: Decision = .{},
+        diagnostic: cuda.Diagnostic = .{},
+        cause: ?anyerror = null,
+        gpu: ?Gpu = null,
+        request: ?Request = null,
+        initialized: bool = false,
+
+        /// Initialize in place: request references this object's model and
+        /// diagnostic. Keep this address, the API and the weights stable.
+        /// Without an input, only a matching cache entry may select CUDA.
+        pub fn init(self: *Self, io: std.Io, api: ?*const cuda.Api, params: *const Params, sample: ?*const Input, cache: *Cache, options: Options) !void {
+            if (self.initialized) return error.AlreadyPrepared;
+            self.* = .{ .params = params, .initialized = true };
+            const driver = api orelse {
+                self.decision.reason = .unavailable;
+                return;
+            };
+            self.select(io, driver, sample, cache, options) catch |err| {
+                self.release();
+                self.cause = err;
+                self.decision = .{ .reason = if (err == error.DeviceOutOfMemory) .memory else .unavailable };
+            };
+        }
+
+        fn select(self: *Self, io: std.Io, api: *const cuda.Api, sample: ?*const Input, cache: *Cache, options: Options) !void {
+            const d = &self.diagnostic;
+            const info = try cuda.probe(api, d);
+            const key: Key = .{ .info = info, .options = options };
+            const hit = cache.key != null and std.meta.eql(cache.key.?, key);
+            if (!hit) cache.clear();
+            if (hit and cache.decision.device == .cpu) {
+                self.decision = cache.decision;
+                self.decision.cache_hit = true;
+                return;
+            }
+            if (!hit and sample == null) return;
+
+            try d.runtime(api.cudaSetDevice(info.device));
+            var free: usize = 0;
+            var total: usize = 0;
+            try d.runtime(api.cudaMemGetInfo(&free, &total));
+            const base = @as(u128, @sizeOf(Input)) + @sizeOf(Output) + @sizeOf(Scratch) + @sizeOf(Params);
+            // Keep the same workspace bound on a cache hit. Lowering it
+            // could change the selected algorithm and invalidate timing.
+            if (base > options.device_limit) return error.DeviceOutOfMemory;
+            const limit = @min(options.workspace_limit, options.device_limit - @as(usize, @intCast(base)));
+            if (base + limit > free) return error.DeviceOutOfMemory;
+
+            self.gpu = try cuda.prepare(api, Model.plan, self.params, .{ .workspace_limit = limit }, d);
+            self.request = try self.gpu.?.request(d);
+            if (hit) {
+                self.decision = cache.decision;
+                self.decision.cache_hit = true;
+                return;
+            }
+            self.decision = try self.calibrate(io, sample.?);
+            if (self.decision.device == .cpu) self.release();
+            if (self.decision.reason == .measured)
+                cache.* = .{ .key = key, .decision = self.decision };
+        }
+
+        fn calibrate(self: *Self, io: std.Io, sample: *const Input) !Decision {
+            const alloc = std.heap.page_allocator;
+            const scratch = try alloc.create(Scratch);
+            defer alloc.destroy(scratch);
+            const expected = try alloc.create(Output);
+            defer alloc.destroy(expected);
+            const output = try alloc.create(Output);
+            defer alloc.destroy(output);
+
+            const rounds = 15;
+            const warmups = 3;
+            var cpu_ns: [rounds]u64 = undefined;
+            var gpu_ns: [rounds]u64 = undefined;
+            for (0..warmups + rounds) |i| {
+                for (0..2) |j| {
+                    const cpu = (i + j) % 2 == 0;
+                    const start = clock.now(io);
+                    if (cpu) {
+                        std.mem.doNotOptimizeAway(sample);
+                        Model.run(sample, self.params, scratch, expected);
+                        std.mem.doNotOptimizeAway(expected);
+                    } else try self.request.?.run(sample, output);
+                    const ns: u64 = @intCast(start.durationTo(clock.now(io)).toNanoseconds());
+                    if (i >= warmups) {
+                        if (cpu) cpu_ns[i - warmups] = ns else gpu_ns[i - warmups] = ns;
+                    }
+                }
+            }
+            for (expected, output) |a, b| {
+                if (!std.math.isFinite(a) or !std.math.isFinite(b) or @abs(a - b) > 1e-5 + 1e-4 * @abs(a))
+                    return .{ .reason = .invalid_output };
+            }
+            std.mem.sort(u64, &cpu_ns, {}, std.sort.asc(u64));
+            std.mem.sort(u64, &gpu_ns, {}, std.sort.asc(u64));
+            const cpu = cpu_ns[rounds / 2];
+            const gpu = gpu_ns[rounds / 2];
+            return .{ .device = if (gpu < cpu) .cuda else .cpu, .reason = .measured, .cpu_ns = cpu, .cuda_ns = gpu };
+        }
+
+        pub fn run(self: *Self, input: *const Input, scratch: *Scratch, output: *Output) !void {
+            if (!self.initialized) return error.NotPrepared;
+            if (self.request) |*req| {
+                try req.run(input, output);
+            } else {
+                Model.run(input, self.params, scratch, output);
+            }
+        }
+
+        fn release(self: *Self) void {
+            if (self.request) |*req| req.deinit();
+            if (self.gpu) |*gpu| gpu.deinit();
+            self.request = null;
+            self.gpu = null;
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.release();
+            self.* = .{};
+        }
+    };
+}

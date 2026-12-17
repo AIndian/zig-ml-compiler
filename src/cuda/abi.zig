@@ -15,12 +15,14 @@ pub const cudaMemcpyHostToDevice = 1;
 pub const cudaMemcpyDeviceToHost = 2;
 pub const cudaMemcpyDeviceToDevice = 3;
 pub const cudaStreamNonBlocking = 1;
+pub const cudaStreamCaptureModeThreadLocal = 1;
 pub const cudaEventDefault = 0;
 pub const cudaEventBlockingSync = 1;
 pub const cudaEventDisableTiming = 2;
 
 // library_types.h, cublas_api.h and cublasLt.h
 pub const CUDA_R_32F = 0;
+pub const CUDA_R_16F = 2;
 pub const CUBLAS_COMPUTE_32F = 68;
 pub const CUBLAS_COMPUTE_32F_PEDANTIC = 69;
 pub const CUBLAS_STATUS_ALLOC_FAILED = 3;
@@ -51,10 +53,30 @@ pub const Heuristic = extern struct {
 
 const Lib = if (builtin.os.tag == .windows) WindowsLibrary else std.DynLib;
 
+/// Optional as a group. A missing graph symbol leaves ordinary dispatch usable.
+const GraphApi = struct {
+    cudaStreamBeginCapture: *const fn (Handle, c_int) callconv(.c) c_int,
+    cudaStreamEndCapture: *const fn (Handle, *Handle) callconv(.c) c_int,
+    cudaGraphInstantiate: *const fn (*Handle, Handle, c_ulonglong) callconv(.c) c_int,
+    cudaGraphDestroy: *const fn (Handle) callconv(.c) c_int,
+    cudaGraphExecDestroy: *const fn (Handle) callconv(.c) c_int,
+    cudaGraphLaunch: *const fn (Handle, Handle) callconv(.c) c_int,
+
+    fn load(runtime: *Lib) ?GraphApi {
+        var graphs: GraphApi = undefined;
+        const info = @typeInfo(GraphApi).@"struct";
+        inline for (info.field_names, info.field_types) |name, T| {
+            @field(graphs, name) = runtime.lookup(T, name) orelse return null;
+        }
+        return graphs;
+    }
+};
+
 pub const Api = struct {
     driver: Lib,
     runtime: Lib,
     lt: Lib,
+    graphs: ?GraphApi,
 
     cudaGetDeviceCount: *const fn (*c_int) callconv(.c) c_int,
     cudaGetDevice: *const fn (*c_int) callconv(.c) c_int,
@@ -72,6 +94,7 @@ pub const Api = struct {
     cudaEventElapsedTime: *const fn (*f32, Handle, Handle) callconv(.c) c_int,
     cudaEventDestroy: *const fn (Handle) callconv(.c) c_int,
     cudaMalloc: *const fn (*Handle, usize) callconv(.c) c_int,
+    cudaMemGetInfo: *const fn (*usize, *usize) callconv(.c) c_int,
     cudaFree: *const fn (Handle) callconv(.c) c_int,
     cudaMallocHost: *const fn (*Handle, usize) callconv(.c) c_int,
     cudaFreeHost: *const fn (Handle) callconv(.c) c_int,
@@ -110,10 +133,11 @@ pub const Api = struct {
         errdefer api.runtime.close();
         api.lt = Lib.open(if (windows) "cublasLt64_13.dll" else "libcublasLt.so.13") catch return error.CublasLtUnavailable;
         errdefer api.lt.close();
+        api.graphs = GraphApi.load(&api.runtime);
         @setEvalBranchQuota(10000);
         const info = @typeInfo(Api).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
-            if (T == Lib) continue;
+            if (T == Lib or T == ?GraphApi) continue;
             const lib = if (comptime std.mem.startsWith(u8, name, "cuda"))
                 &api.runtime
             else if (comptime std.mem.startsWith(u8, name, "cublasLt"))

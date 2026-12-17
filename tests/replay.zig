@@ -1,0 +1,159 @@
+//! CUDA Graphs integration coverage. The captured work uses device buffers only.
+const std = @import("std");
+const ml = @import("ml");
+const cuda = ml.cuda;
+const same = std.testing.expectEqualSlices;
+const fails = std.testing.expectError;
+
+test "replay follows new uploads through a residual and input passthrough" {
+    var api = try cuda.Api.open();
+    defer api.close();
+    var d: cuda.Diagnostic = .{};
+    errdefer std.debug.print("{any}\n", .{d});
+    const plan = try ml.GraphPlan(4).init(.{
+        .input = .{ .rows = 2, .cols = 2 },
+        .nodes = &.{
+            .{ .matmul = .{ .src = 0, .weights = .{ .rows = 2, .cols = 2 } } },
+            .{ .bias = .{ .src = 1, .width = 2 } },
+            .{ .relu = 2 },
+            .{ .add = .{ .lhs = 3, .rhs = 0 } },
+        },
+        .outputs = &.{ 4, 0 },
+    }, .{});
+    var model = try cuda.prepare(&api, plan, &.{ 2, -1, -1, 1, 1, -2 }, .{}, &d);
+    defer model.deinit();
+    var req = try model.request(&d);
+    defer req.deinit();
+    try fails(error.InputNotReady, req.capture());
+    try fails(error.NotRecording, req.enqueueReplay());
+    var y: [8]f32 = undefined;
+    try req.upload(&.{ 1, 2, -3, 4 });
+    try req.capture();
+    try fails(error.OutputNotReady, req.download(&y));
+    const exec = req.graph_exec;
+    try req.begin();
+    try fails(error.RequestBusy, req.capture());
+    try req.enqueueReplay();
+    try req.finish();
+    try req.download(&y);
+    try same(f32, &.{ 2, 2, -3, 9, 1, 2, -3, 4 }, &y);
+    try req.upload(&.{ 0, 0, 0, 0 });
+    try req.capture();
+    try std.testing.expectEqual(exec, req.graph_exec);
+    try req.begin();
+    for (0..3) |_| try req.enqueueReplay();
+    try req.finish();
+    try req.download(&y);
+    try same(f32, &.{ 1, 0, 1, 0, 0, 0, 0, 0 }, &y);
+}
+
+test "replay of two layers is local to each request" {
+    var api = try cuda.Api.open();
+    defer api.close();
+    var da: cuda.Diagnostic = .{};
+    var db: cuda.Diagnostic = .{};
+    const Model = ml.compile(.{ .rows = 2, .cols = 2 }, &.{
+        .{ .matmul = .{ .rows = 2, .cols = 3 } }, .{ .bias = 3 }, .relu,
+        .{ .matmul = .{ .rows = 3, .cols = 1 } }, .{ .bias = 1 },
+    });
+    const params = [_]f32{ 1, -1, 1, 0, 1, 2, 1, 0, -1, 2, -1, 1, 0.5 };
+    var model = try cuda.prepare(&api, Model.plan, &params, .{}, &da);
+    defer model.deinit();
+    var a = try model.request(&da);
+    defer a.deinit();
+    var b = try model.request(&db);
+    defer b.deinit();
+    try a.upload(&.{ 1, 2, -2, 1 });
+    try b.upload(&.{ -2, 1, 1, 2 });
+    try a.capture();
+    try b.capture();
+    try a.begin();
+    try a.enqueueReplay();
+    try b.begin();
+    try b.enqueueReplay();
+    try b.finish();
+    try a.finish();
+    var y: [2]f32 = undefined;
+    try a.download(&y);
+    try same(f32, &.{ 7.5, -2.5 }, &y);
+    try b.download(&y);
+    try same(f32, &.{ -2.5, 7.5 }, &y);
+}
+
+test "missing CUDA graph functions leave ordinary dispatch available" {
+    var api = try cuda.Api.open();
+    defer api.close();
+    api.graphs = null;
+    var d: cuda.Diagnostic = .{};
+    const identity = try ml.GraphPlan(0).init(.{ .input = .{ .rows = 1, .cols = 1 }, .nodes = &.{}, .outputs = &.{0} }, .{});
+    var model = try cuda.prepare(&api, identity, &.{}, .{}, &d);
+    defer model.deinit();
+    var req = try model.request(&d);
+    defer req.deinit();
+    try req.upload(&.{42});
+    try fails(error.CudaGraphsUnavailable, req.capture());
+    try req.begin();
+    try req.enqueue();
+    try req.finish();
+    var y: [1]f32 = undefined;
+    try req.download(&y);
+    try same(f32, &.{42}, &y);
+    try req.begin();
+    try fails(error.GraphNotCaptured, req.enqueueReplay());
+    try fails(error.RequestFailed, req.capture());
+}
+
+test "failed capture and instantiation release the temporary graph and allow retry" {
+    const Fault = struct {
+        const Handle = ?*anyopaque;
+        var copy: @FieldType(cuda.Api, "cudaMemcpyAsync") = undefined;
+        var destroy: *const fn (Handle) callconv(.c) c_int = undefined;
+        var copies: usize = 0;
+        var destroyed: usize = 0;
+
+        fn failAfterWarmup(dst: Handle, src: ?*const anyopaque, bytes: usize, kind: c_int, stream: Handle) callconv(.c) c_int {
+            copies += 1;
+            if (copies == 2) return 1;
+            return copy(dst, src, bytes, kind, stream);
+        }
+
+        fn noMemory(_: *Handle, _: Handle, _: c_ulonglong) callconv(.c) c_int {
+            return 2;
+        }
+
+        fn countDestroy(graph: Handle) callconv(.c) c_int {
+            const status = destroy(graph);
+            if (status == 0) destroyed += 1;
+            return status;
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    const graphs = api.graphs.?;
+    var d: cuda.Diagnostic = .{};
+    const identity = try ml.GraphPlan(0).init(.{ .input = .{ .rows = 1, .cols = 1 }, .nodes = &.{}, .outputs = &.{0} }, .{});
+    var model = try cuda.prepare(&api, identity, &.{}, .{}, &d);
+    defer model.deinit();
+    var req = try model.request(&d);
+    defer req.deinit();
+    try req.upload(&.{42});
+    Fault.destroy = graphs.cudaGraphDestroy;
+    api.graphs.?.cudaGraphDestroy = Fault.countDestroy;
+    Fault.copy = api.cudaMemcpyAsync;
+    api.cudaMemcpyAsync = Fault.failAfterWarmup;
+    try fails(error.CudaRuntimeFailure, req.capture());
+    try std.testing.expectEqual(1, Fault.destroyed);
+    api.cudaMemcpyAsync = Fault.copy;
+    api.graphs.?.cudaGraphInstantiate = Fault.noMemory;
+    try fails(error.DeviceOutOfMemory, req.capture());
+    try std.testing.expectEqual(2, Fault.destroyed);
+    api.graphs.?.cudaGraphInstantiate = graphs.cudaGraphInstantiate;
+    try req.capture();
+    try std.testing.expectEqual(3, Fault.destroyed);
+    try req.begin();
+    try req.enqueueReplay();
+    try req.finish();
+    var y: [1]f32 = undefined;
+    try req.download(&y);
+    try same(f32, &.{42}, &y);
+}

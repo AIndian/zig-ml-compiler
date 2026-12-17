@@ -43,6 +43,17 @@ pub fn build(b: *std.Build) void {
         gpu_tests.dependOn(&b.addRunArtifact(suite).step);
         tests.dependOn(gpu_tests);
     }
+    if (target.result.os.tag == .linux) {
+        const blas = b.addExecutable(.{ .name = "blas-bench", .root_module = b.createModule(.{
+            .root_source_file = b.path("src/blas_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "ml", .module = ml }},
+        }) });
+        b.step("blas-bench-bin", "Install Linux single-threaded OpenBLAS comparison")
+            .dependOn(&b.addInstallArtifact(blas, .{}).step);
+    }
     const Program = struct { source: []const u8, name: []const u8, step: []const u8, help: []const u8, gpu: bool = false };
     for ([_]Program{
         .{ .source = "src/main.zig", .name = "ml-demo", .step = "run", .help = "Run the two-layer example" },
@@ -51,6 +62,8 @@ pub fn build(b: *std.Build) void {
         .{ .source = "src/graph_bench.zig", .name = "graph-bench", .step = "graph-bench", .help = "Time residual execution" },
         .{ .source = "src/cuda_demo.zig", .name = "cuda-demo", .step = "cuda-run", .help = "Run the two-layer CUDA example", .gpu = true },
         .{ .source = "src/cuda_bench.zig", .name = "cuda-bench", .step = "cuda-bench", .help = "Time CPU and CUDA execution", .gpu = true },
+        .{ .source = "src/accuracy.zig", .name = "accuracy", .step = "accuracy", .help = "Evaluate a packed classifier fixture", .gpu = true },
+        .{ .source = "src/tune_bench.zig", .name = "tune-bench", .step = "tune-bench", .help = "Compare graph replay, precision and device selection", .gpu = true },
     }) |program| {
         if (program.gpu and !cuda) continue;
         const exe = b.addExecutable(.{

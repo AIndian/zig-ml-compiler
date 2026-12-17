@@ -12,8 +12,14 @@ pub const Api = abi.Api;
 pub const Diagnostic = ctx.Diagnostic;
 pub const probe = ctx.probe;
 pub const DeviceBuffer = request_mod.DeviceBuffer;
+pub const Auto = @import("cuda/auto.zig").Auto;
 
+pub const Precision = enum { fp32, fp16 };
 pub const Options = struct {
+    /// Measure a bounded set of cuBLASLt algorithms during preparation.
+    tune: bool = false,
+    /// Only the product operands change precision. Bias and results stay f32.
+    precision: Precision = .fp32,
     /// Maximum additional cuBLASLt bytes per concurrent request.
     workspace_limit: usize = 8 * 1024 * 1024,
     /// Set false to exercise separate bias and ReLU even on capable hardware.
@@ -30,6 +36,7 @@ pub fn prepare(api: *const Api, plan: anytype, params: []const f32, options: Opt
         .plan = plan,
         .info = try probe(api, d),
         .weights_bytes = params.len * 4,
+        .precision = options.precision,
     };
     errdefer model.deinit();
     d.operation = "prepare";
@@ -42,7 +49,23 @@ pub fn prepare(api: *const Api, plan: anytype, params: []const f32, options: Opt
         var stream: Handle = null;
         try d.runtime(api.cudaStreamCreateWithFlags(&stream, abi.cudaStreamNonBlocking));
         defer _ = api.cudaStreamDestroy(stream);
-        try d.runtime(api.cudaMemcpyAsync(model.weights, params.ptr, model.weights_bytes, abi.cudaMemcpyHostToDevice, stream));
+        // Preserve all original parameter offsets, including those of f32
+        // biases. Each half matrix uses the first half of its original slot.
+        const packed_params = if (options.precision == .fp16) try std.heap.page_allocator.dupe(f32, params) else null;
+        defer if (packed_params) |p| std.heap.page_allocator.free(p);
+        if (packed_params) |p| {
+            for (plan.steps[0..plan.kernel_count]) |step| {
+                const off = step.weights orelse continue;
+                const len = plan.tensors[step.lhs].shape.cols * plan.tensors[step.result].shape.cols;
+                const half: [*]f16 = @ptrCast(p[off..].ptr);
+                for (params[off..][0..len], 0..) |value, j| {
+                    if (!std.math.isFinite(value) or @abs(value) > 65504) return error.HalfWeightOutOfRange;
+                    half[j] = @floatCast(value);
+                }
+            }
+        }
+        const upload: []const f32 = packed_params orelse params;
+        try d.runtime(api.cudaMemcpyAsync(model.weights, upload.ptr, model.weights_bytes, abi.cudaMemcpyHostToDevice, stream));
         try d.runtime(api.cudaStreamSynchronize(stream));
     }
     if (plan.steps.len == 0) return model;
@@ -51,6 +74,15 @@ pub fn prepare(api: *const Api, plan: anytype, params: []const f32, options: Opt
         if (@max(d.m, d.n, d.k) > std.math.maxInt(i32) or plan.slots[step.result].len > std.math.maxInt(u32))
             return error.UnsupportedDimensions;
         if (step.kind == .matmul) {
+            if (options.precision == .fp16) {
+                const elements = plan.tensors[step.lhs].len;
+                if (elements > std.math.maxInt(u32)) return error.UnsupportedDimensions;
+                model.cast_bytes = @max(model.cast_bytes, elements * 2);
+                if (model.cast_module == null) {
+                    try d.driver(api.cuModuleLoadData(&model.cast_module, @embedFile("cuda/cast.ptx")));
+                    try d.driver(api.cuModuleGetFunction(&model.cast_fn, model.cast_module, "narrow"));
+                }
+            }
             const g = try Gemm.init(api, model.lt, d, model.weights, &plan, options);
             model.products[i] = g;
             model.workspace_bytes = @max(model.workspace_bytes, g.workspace);
@@ -78,6 +110,10 @@ pub fn Prepared(comptime Plan: type) type {
         weights_bytes: usize,
         workspace_bytes: usize = 0,
         fused_count: usize = 0,
+        precision: Precision,
+        cast_bytes: usize = 0,
+        cast_module: Handle = null,
+        cast_fn: Handle = null,
         module: Handle = null,
         pointwise: Handle = null,
 
@@ -88,6 +124,7 @@ pub fn Prepared(comptime Plan: type) type {
 
         pub fn deinit(self: *Self) void {
             const api = self.api;
+            if (self.cast_module) |p| _ = api.cuModuleUnload(p);
             if (self.module) |p| _ = api.cuModuleUnload(p);
             for (&self.products) |*g| g.deinit(api);
             if (self.weights) |p| _ = api.cudaFree(p);

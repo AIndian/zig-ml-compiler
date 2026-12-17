@@ -16,6 +16,8 @@ pub const Gemm = struct {
     algorithm_id: c_int = -1,
     workspace: usize = 0,
     fused: bool = false,
+    half: bool = false,
+    tuning: @import("tune.zig").Report = .{},
 
     pub fn deinit(self: *Gemm, api: *const Api) void {
         for ([_]Handle{ self.w, self.x, self.y }) |layout| {
@@ -26,10 +28,11 @@ pub const Gemm = struct {
     }
 
     pub fn init(api: *const Api, lt: Handle, d: *Diagnostic, weights: Handle, plan: anytype, options: anytype) !Gemm {
-        var g: Gemm = .{};
+        var g: Gemm = .{ .half = options.precision == .fp16 };
+        const operand: c_int = if (g.half) abi.CUDA_R_16F else abi.CUDA_R_32F;
         errdefer g.deinit(api);
-        try d.lt(api.cublasLtMatrixLayoutCreate(&g.w, abi.CUDA_R_32F, d.n, d.k, @intCast(d.n)));
-        try d.lt(api.cublasLtMatrixLayoutCreate(&g.x, abi.CUDA_R_32F, d.k, d.m, @intCast(d.k)));
+        try d.lt(api.cublasLtMatrixLayoutCreate(&g.w, operand, d.n, d.k, @intCast(d.n)));
+        try d.lt(api.cublasLtMatrixLayoutCreate(&g.x, operand, d.k, d.m, @intCast(d.k)));
         try d.lt(api.cublasLtMatrixLayoutCreate(&g.y, abi.CUDA_R_32F, d.n, d.m, @intCast(d.n)));
         var pref: Handle = null;
         try d.lt(api.cublasLtMatmulPreferenceCreate(&pref));
@@ -50,9 +53,10 @@ pub const Gemm = struct {
             const alignment: u32 = @intCast(std.math.gcd(256, off * 4));
             try d.lt(api.cublasLtMatmulPreferenceSetAttribute(pref, attr, &alignment, @sizeOf(u32)));
         }
+        const tune_weights = if (options.tune) ctx.offset(weights, step.weights.?) else null;
         const bias = if (step.bias) |off| ctx.offset(weights, off) else null;
         if (options.fuse and (bias != null or step.relu)) {
-            if (g.select(api, lt, pref, d, limit, bias, step.relu)) |_| {
+            if (g.select(api, lt, pref, d, limit, tune_weights, bias, step.relu)) |_| {
                 g.fused = true;
                 return g;
             } else |err| {
@@ -64,12 +68,12 @@ pub const Gemm = struct {
                 d.status = 0;
             }
         }
-        try g.select(api, lt, pref, d, limit, null, false);
+        try g.select(api, lt, pref, d, limit, tune_weights, null, false);
         return g;
     }
 
-    fn select(g: *Gemm, api: *const Api, lt: Handle, pref: Handle, d: *Diagnostic, limit: usize, bias: Handle, relu: bool) !void {
-        try d.lt(api.cublasLtMatmulDescCreate(&g.op, abi.CUBLAS_COMPUTE_32F_PEDANTIC, abi.CUDA_R_32F));
+    fn select(g: *Gemm, api: *const Api, lt: Handle, pref: Handle, d: *Diagnostic, limit: usize, tune_weights: Handle, bias: Handle, relu: bool) !void {
+        try d.lt(api.cublasLtMatmulDescCreate(&g.op, if (g.half) abi.CUBLAS_COMPUTE_32F else abi.CUBLAS_COMPUTE_32F_PEDANTIC, abi.CUDA_R_32F));
         if (bias != null or relu) {
             const epilogue: c_int = if (bias != null)
                 (if (relu) abi.CUBLASLT_EPILOGUE_RELU_BIAS else abi.CUBLASLT_EPILOGUE_BIAS)
@@ -81,7 +85,12 @@ pub const Gemm = struct {
         var results: [8]abi.Heuristic = undefined;
         var count: c_int = 0;
         try d.lt(api.cublasLtMatmulAlgoGetHeuristic(lt, g.op, g.w, g.x, g.y, g.y, pref, results.len, &results, &count));
-        for (results[0..@intCast(count)]) |*candidate| {
+        const choices = results[0..@intCast(count)];
+        if (tune_weights) |w| {
+            try @import("tune.zig").choose(g, api, d, lt, w, choices, limit);
+            return;
+        }
+        for (choices) |*candidate| {
             if (candidate.state != 0 or candidate.workspaceSize > limit) continue;
             g.algorithm = candidate.algo;
             try d.lt(api.cublasLtMatmulAlgoConfigGetAttribute(&g.algorithm, abi.CUBLASLT_ALGO_CONFIG_ID, &g.algorithm_id, @sizeOf(c_int), null));

@@ -1,0 +1,108 @@
+//! Bound the cost of GPU algorithm selection to preparation. The default
+//! remains the first supported heuristic. Never time during inference.
+const std = @import("std");
+const abi = @import("abi.zig");
+const ctx = @import("context.zig");
+const Handle = abi.Handle;
+const max_candidates = 4;
+const rounds = 5;
+const group = 8;
+
+pub const Report = struct {
+    count: usize = 0,
+    ids: [max_candidates]c_int = @splat(-1),
+    workspace_bytes: [max_candidates]usize = @splat(0),
+    median_ns: [max_candidates]u64 = @splat(0),
+    selected: usize = 0,
+};
+
+pub fn choose(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, w: Handle, choices: []const abi.Heuristic, limit: usize) !void {
+    var selected: [max_candidates]*const abi.Heuristic = undefined;
+    var max_bytes: usize = 0;
+    var report: Report = .{};
+    for (choices) |*candidate| {
+        if (candidate.state != 0 or candidate.workspaceSize > limit) continue;
+        const i = report.count;
+        selected[i] = candidate;
+        report.workspace_bytes[i] = candidate.workspaceSize;
+        try d.lt(api.cublasLtMatmulAlgoConfigGetAttribute(&candidate.algo, abi.CUBLASLT_ALGO_CONFIG_ID, &report.ids[i], @sizeOf(c_int), null));
+        max_bytes = @max(max_bytes, candidate.workspaceSize);
+        report.count += 1;
+        if (report.count == max_candidates) break;
+    }
+    if (report.count == 0) return error.UnsupportedAlgorithm;
+    const allocator = std.heap.page_allocator;
+    const input_bytes = d.m * d.k * (if (g.half) @as(usize, 2) else 4);
+    const output_elements = d.m * d.n;
+    const x = try d.allocate(api, input_bytes);
+    defer _ = api.cudaFree(x);
+    const y = try d.allocate(api, output_elements * 4);
+    defer _ = api.cudaFree(y);
+    const workspace = try d.allocate(api, max_bytes);
+    defer if (workspace) |ptr| {
+        _ = api.cudaFree(ptr);
+    };
+    const input = try allocator.alloc(f32, d.m * d.k);
+    defer allocator.free(input);
+    const golden = try allocator.alloc(f32, output_elements);
+    defer allocator.free(golden);
+    const actual = try allocator.alloc(f32, output_elements);
+    defer allocator.free(actual);
+    for (0..input.len) |j| {
+        const value = (@as(f32, @floatFromInt(j % 31)) - 15) / 16;
+        if (g.half) {
+            const half: [*]f16 = @ptrCast(input.ptr);
+            half[j] = @floatCast(value);
+        } else input[j] = value;
+    }
+    var stream: Handle = null;
+    var start: Handle = null;
+    var done: Handle = null;
+    try d.runtime(api.cudaStreamCreateWithFlags(&stream, abi.cudaStreamNonBlocking));
+    defer _ = api.cudaStreamDestroy(stream);
+    try d.runtime(api.cudaEventCreateWithFlags(&start, abi.cudaEventDefault));
+    defer _ = api.cudaEventDestroy(start);
+    try d.runtime(api.cudaEventCreateWithFlags(&done, abi.cudaEventDefault));
+    defer _ = api.cudaEventDestroy(done);
+    errdefer _ = api.cudaStreamSynchronize(stream);
+    try d.runtime(api.cudaMemcpyAsync(x, input.ptr, input_bytes, abi.cudaMemcpyHostToDevice, stream));
+    var times: [max_candidates][rounds]u64 = undefined;
+    const candidates = selected[0..report.count];
+    // Check each algorithm against the original heuristic before comparing
+    // its time. The hardware suite separately uses an independent FP64 oracle.
+    for (candidates, 0..) |c, i| {
+        g.algorithm = c.algo;
+        g.workspace = c.workspaceSize;
+        try g.launch(api, d, lt, stream, workspace, w, x, y);
+        const target = if (i == 0) golden else actual;
+        try d.runtime(api.cudaMemcpyAsync(target.ptr, y, output_elements * 4, abi.cudaMemcpyDeviceToHost, stream));
+        try d.runtime(api.cudaStreamSynchronize(stream));
+        for (target, golden) |a, b| {
+            if (!std.math.isFinite(a) or @abs(a - b) > 1e-5 + 1e-4 * @abs(b)) return error.AlgorithmMismatch;
+        }
+    }
+    for (0..rounds) |r| {
+        for (0..candidates.len) |index| {
+            const i = (r + index) % candidates.len;
+            const c = candidates[i];
+            g.algorithm = c.algo;
+            g.workspace = c.workspaceSize;
+            try d.runtime(api.cudaEventRecord(start, stream));
+            for (0..group) |_| try g.launch(api, d, lt, stream, workspace, w, x, y);
+            try d.runtime(api.cudaEventRecord(done, stream));
+            try d.runtime(api.cudaEventSynchronize(done));
+            var ms: f32 = undefined;
+            try d.runtime(api.cudaEventElapsedTime(&ms, start, done));
+            times[i][r] = @intFromFloat(@round(ms * 1e6 / group));
+        }
+    }
+    for (0..candidates.len) |i| {
+        std.mem.sort(u64, &times[i], {}, std.sort.asc(u64));
+        report.median_ns[i] = times[i][rounds / 2];
+        if (report.median_ns[i] < report.median_ns[report.selected]) report.selected = i;
+    }
+    g.algorithm = candidates[report.selected].algo;
+    g.workspace = candidates[report.selected].workspaceSize;
+    g.algorithm_id = report.ids[report.selected];
+    g.tuning = report;
+}

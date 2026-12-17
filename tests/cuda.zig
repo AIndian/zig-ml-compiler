@@ -2,6 +2,10 @@
 const std = @import("std");
 const ml = @import("ml");
 const cuda = ml.cuda;
+test {
+    _ = @import("replay.zig");
+    _ = @import("optimization.zig");
+}
 const equal = std.testing.expectEqual;
 const same = std.testing.expectEqualSlices;
 
