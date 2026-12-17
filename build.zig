@@ -3,11 +3,16 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const cuda = b.option(bool, "cuda", "Enable the optional CUDA 13 backend") orelse false;
+    const config = b.addOptions();
+    config.addOption(bool, "cuda", cuda);
     const ml = b.addModule("ml", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = if (cuda and target.result.os.tag == .linux) true else null,
     });
+    ml.addOptions("build_options", config);
     const tests = b.step("test", "Run compiler, kernel and graph tests");
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ml })).step);
 
@@ -21,13 +26,31 @@ pub fn build(b: *std.Build) void {
         tests.dependOn(&b.addRunArtifact(suite).step);
     }
 
-    const Program = struct { source: []const u8, name: []const u8, step: []const u8, help: []const u8 };
+    // CI compiles the optional code without a toolkit. Only cuda-test and
+    // the CUDA executables require a driver and a real GPU at run time.
+    const check = if (cuda) b.step("cuda-check", "Compile CUDA tests, demo and benchmarks without running them") else null;
+    if (check) |compile_only| {
+        const suite = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/cuda.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ml", .module = ml }},
+        }) });
+        compile_only.dependOn(&suite.step);
+        const gpu_tests = b.step("cuda-test", "Run CUDA integration tests on a real device");
+        gpu_tests.dependOn(&b.addRunArtifact(suite).step);
+        tests.dependOn(gpu_tests);
+    }
+    const Program = struct { source: []const u8, name: []const u8, step: []const u8, help: []const u8, gpu: bool = false };
     for ([_]Program{
         .{ .source = "src/main.zig", .name = "ml-demo", .step = "run", .help = "Run the two-layer example" },
         .{ .source = "src/inspect.zig", .name = "ml-plan", .step = "plan", .help = "Print residual and branching execution plans" },
         .{ .source = "src/bench.zig", .name = "ml-bench", .step = "bench", .help = "Time a fused dense layer" },
         .{ .source = "src/graph_bench.zig", .name = "graph-bench", .step = "graph-bench", .help = "Time residual execution" },
+        .{ .source = "src/cuda_demo.zig", .name = "cuda-demo", .step = "cuda-run", .help = "Run the two-layer CUDA example", .gpu = true },
+        .{ .source = "src/cuda_bench.zig", .name = "cuda-bench", .step = "cuda-bench", .help = "Time CPU and CUDA execution", .gpu = true },
     }) |program| {
+        if (program.gpu and !cuda) continue;
         const exe = b.addExecutable(.{
             .name = program.name,
             .root_module = b.createModule(.{
@@ -37,12 +60,13 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{.{ .name = "ml", .module = ml }},
             }),
         });
+        if (program.gpu) check.?.dependOn(&exe.step);
         const run = b.addRunArtifact(exe);
         run.addPassthruArgs();
         b.step(program.step, program.help).dependOn(&run.step);
         if (std.mem.eql(u8, program.step, "run")) {
             b.installArtifact(exe);
-        } else if (std.mem.endsWith(u8, program.step, "bench")) {
+        } else if (program.gpu or std.mem.endsWith(u8, program.step, "bench")) {
             b.step(b.fmt("{s}-bin", .{program.step}), "Install benchmark for repeated runs")
                 .dependOn(&b.addInstallArtifact(exe, .{}).step);
         }

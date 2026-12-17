@@ -1,0 +1,45 @@
+// One thread per FP32 element. A zero period disables the second operand.
+// Use period = columns for bias and period = element count for a residual.
+.version 8.0
+.target sm_75
+.address_size 64
+
+.visible .entry pointwise(
+    .param .u64 src, .param .u64 other, .param .u64 dst,
+    .param .u32 count, .param .u32 period, .param .u32 rectify
+)
+{
+    .reg .u32 %r<10>;
+    .reg .u64 %d<9>;
+    .reg .f32 %f<3>;
+    .reg .pred %p;
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [count];
+    setp.ge.u32 %p, %r3, %r4;
+    @%p ret;
+
+    mul.wide.u32 %d0, %r3, 4;
+    ld.param.u64 %d1, [src];
+    add.u64 %d2, %d1, %d0;
+    ld.global.f32 %f0, [%d2];
+    ld.param.u32 %r5, [period];
+    setp.eq.u32 %p, %r5, 0;
+    @%p bra activate;
+    rem.u32 %r6, %r3, %r5;
+    mul.wide.u32 %d3, %r6, 4;
+    ld.param.u64 %d4, [other];
+    add.u64 %d5, %d4, %d3;
+    ld.global.f32 %f1, [%d5];
+    add.rn.f32 %f0, %f0, %f1;
+activate:
+    ld.param.u32 %r7, [rectify];
+    setp.ne.u32 %p, %r7, 0;
+    @%p max.f32 %f0, %f0, 0f00000000;
+    ld.param.u64 %d6, [dst];
+    add.u64 %d7, %d6, %d0;
+    st.global.f32 [%d7], %f0;
+    ret;
+}

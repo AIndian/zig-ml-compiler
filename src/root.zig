@@ -3,6 +3,7 @@ const std = @import("std");
 const planner = @import("plan.zig");
 const backend = @import("backend.zig");
 pub const ir = @import("ir.zig");
+pub const cuda = if (@import("build_options").cuda) @import("cuda.zig") else void;
 
 pub const Shape = ir.Shape;
 pub const Op = planner.Op;

@@ -1,6 +1,6 @@
 .{
     .name = .zig_ml_compiler,
-    .version = "0.2.0-dev",
+    .version = "0.3.0-dev",
     .fingerprint = 0x9b541e09dc557a9a,
     .minimum_zig_version = "0.17.1",
     .paths = .{ "build.zig", "build.zig.zon", "src", "tests", "README.md" },
