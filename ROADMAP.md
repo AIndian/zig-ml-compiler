@@ -4,7 +4,7 @@
 
 The first release should run a trained dense network on either a CPU or an NVIDIA GPU. Given the same model and inputs, it should return results within a published error bound, explain its hardware choice, and report the time and memory required. Keep graph analysis, scheduling, code generation, resource ownership and the public interface in Zig. Call vendor math libraries through their C interfaces where they win on measured workloads.
 
-**First decision to answer:** At what batch size does a GPU beat the CPU once copies and waiting are included? Answer separately for data already on the device and for requests that arrive in system memory. Until measurements justify automatic selection, keep the existing CPU default.
+**First decision to answer:** At what batch size does a GPU beat the CPU once copies and waiting are included? Answer separately for data already on the device and for requests that arrive in system memory. Keep CPU execution as the default. Callers with fixed models can now opt into measured selection.
 
 ## Starting point
 
@@ -66,6 +66,10 @@ Use [NVIDIA CUDA](https://developer.nvidia.com/cuda/gpus) first because the deve
 **Exit test:** reproduce `[7.5, -2.5]` on the GPU and compare every supported fusion combination with the reference. Exercise missing devices, unsupported layouts, allocation failures and concurrent requests. Capture a timeline proving that no weights or intermediate activations cross the bus during a warm, device-resident run. Verify cleanup under injected failures.
 
 ### 0.4 · Optimize from profiles
+
+**Implementation update, December 18, 2026.** The [v0.4 development build](https://github.com/AIndian/zig-ml-compiler/commit/27cae93) reuses weight vectors across rows, measures optional cuBLASLt choices, replays CUDA Graphs and supports FP16 operands with FP32 accumulation. [Automatic selection](docs/CUDA.md#choosing-a-device) includes transfer costs for fixed FP32 models. In the [benchmark report](benchmarks/V04.md), all 18 held-out input trials met the latency target across three calibrated shapes. CPU tiling and resident replay improved latency. Timed algorithm selection gave mixed results, so it remains opt-in.
+
+Proceed to bounded import as a development milestone. Keep broader qualification open for more shapes, models and GPUs. Packed CPU weights, worker threads, a general PTX emitter, per-kernel profiling and automatic placement for runtime graphs still need separate evidence. The current conversion and pointwise PTX programs are fixed kernels.
 
 | Work area | Implementation experiment | Keep it when |
 | --- | --- | --- |

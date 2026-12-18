@@ -1,0 +1,14 @@
+start_ns,end_ns,stream,phase,operation,bytes
+0,512,13,weights,HtoD,52
+70484496,70484784,14,input,HtoD,16
+70664143,70666927,14,warmup,gemmSN_NN_kernel,
+70714063,70715279,14,warmup,kernel,
+71270315,71271403,15,replay-1,gemmSN_NN_kernel,
+71271595,71272523,15,replay-1,kernel,
+71333195,71334219,15,replay-2,gemmSN_NN_kernel,
+71334411,71335339,15,replay-2,kernel,
+71403594,71404650,15,replay-3,gemmSN_NN_kernel,
+71404810,71405770,15,replay-3,kernel,
+71488202,71489226,15,replay-4,gemmSN_NN_kernel,
+71489418,71490378,15,replay-4,kernel,
+71613161,71614857,14,output,DtoH,8

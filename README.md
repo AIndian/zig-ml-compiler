@@ -1,7 +1,9 @@
 # zig-ml-compiler
 
-A Zig compiler for dense neural networks on CPUs and NVIDIA GPUs. The v0.3
-development build runs branching graphs, residual connections and multiple outputs.
+A Zig compiler for dense neural networks on CPUs and NVIDIA GPUs. The v0.4
+development build reuses weights across rows on the CPU. It adds optional
+CPU/GPU selection, cuBLASLt tuning, CUDA Graph replay and FP16 products.
+Branching graphs, residual connections and multiple outputs work on both devices.
 Compile a fixed model ahead of time or prepare a plan from runtime dimensions.
 Both paths use the same shape checks, fusion rules and memory planner.
 
@@ -11,6 +13,7 @@ Both paths use the same shape checks, fusion rules and memory planner.
 - [Code walkthrough and glossary](docs/WALKTHROUGH.md) explains the Zig syntax, memory layout, tests and benchmark.
 - [Production roadmap](ROADMAP.md) sets out the CPU and GPU performance targets, CUDA implementation plan and release criteria.
 - [CUDA guide](docs/CUDA.md) explains GPU setup, memory ownership, execution and profiling.
+- [v0.4 results and raw samples](benchmarks/V04.md) compare v0.3, Jane Street OxCaml, OpenBLAS, CPU/GPU selection, replay and FP16 accuracy.
 - [v0.3 measurements](benchmarks/V03.md) compare CPU and GPU latency, transfer costs, v0.2 and OxCaml.
 - [v0.2 measurements](benchmarks/V02.md) compare v0.1 and OxCaml on the same CPU, and measure the new residual paths.
 - [v0.1 test and benchmark report](benchmarks/RESULTS.md) compares the generated CPU kernel with an independent OxCaml implementation and links the raw measurements.
@@ -135,6 +138,13 @@ Pass a runtime `plan` in place of `Residual.plan` to use a graph built from
 runtime dimensions. An explicit GPU request reports errors to the caller.
 The CPU entry points keep their original behavior.
 
+For fixed models with host inputs, [automatic selection](docs/CUDA.md#choosing-a-device)
+can time both paths during setup. For repeated work on resident data, try
+[CUDA Graph replay](docs/CUDA.md#replaying-a-request). Use FP32 by default.
+Check accuracy on your own data before enabling FP16. On our RTX 5090, the
+two-layer demo took 18.9 µs per resident call and 14.3 µs with replay.
+Those figures exclude upload, capture and download.
+
 ## How the compiler works
 
 - [Graph verification](src/ir.zig) checks references and dimensions, rejects
@@ -145,9 +155,10 @@ The CPU entry points keep their original behavior.
 - [CPU dispatch](src/backend.zig) specializes fixed plans or walks a prepared
   plan at runtime. Parameters follow declaration order, including unused
   nodes. Outputs are concatenated in the requested order.
-- [CPU execution](src/cpu.zig) processes columns in SIMD groups and handles
-  remaining columns with a scalar loop. Each kernel stores its result after
-  applying the fused operations. Inference requires no heap allocation.
+- [CPU execution](src/cpu.zig) reuses two vectors of weights across
+  four or eight rows and finishes partial tiles with vector and scalar loops.
+  Each kernel stores its result after applying the fused operations.
+  CPU inference requires no heap allocation.
 
 The [benchmark](src/bench.zig) warms up a single fused layer, then reports
 mean time per batch of 16 inputs over 1,000 runs and a checksum. For individual
@@ -169,4 +180,5 @@ the new residual graph.
 
 Both backends accept one two-dimensional, row-major `f32` input.
 Matrix multiplication uses parameter weights. Add requires equal shapes.
-Model-file import, training and automatic device selection remain future work.
+Importing models from files is the next [milestone](ROADMAP.md).
+Training is outside the current inference API.

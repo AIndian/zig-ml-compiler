@@ -2,6 +2,7 @@
 import argparse
 import io
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -58,6 +59,8 @@ def summarize(data):
     for run in data["runs"]:
         common.validate(run["rows"], run["repetition"] - 1)
         grouped.setdefault(run["revision"], []).append(run)
+    if set(grouped) != {"current", "baseline"}:
+        raise ValueError("Expected current and baseline runs")
     for name, runs in grouped.items():
         if [r["repetition"] for r in runs] != list(range(1, data["metadata"]["rounds"]+1)):
             raise ValueError("Missing rounds")
@@ -65,12 +68,20 @@ def summarize(data):
         common.summarize(runs)
     for shape in common.SHAPES:
         for mode in common.MODES:
-            times = {}
-            for name, runs in grouped.items():
-                times[name] = [median(r["samples_ns"]) for run in runs for row in run["rows"]
-                               if tuple(row["shape"]) == shape for r in row["results"] if r["mode"] == mode]
-            ratios = [100 * (a/b - 1) for a, b in zip(times["current"], times["baseline"], strict=True)]
-            print(shape, mode, f"paired change {median(ratios):+.2f}%, lower in {sum(x<0 for x in ratios)}/{len(ratios)}")
+            samples = {
+                name: [r["samples_ns"] for run in runs for row in run["rows"]
+                       if tuple(row["shape"]) == shape for r in row["results"] if r["mode"] == mode]
+                for name, runs in grouped.items()
+            }
+            for label, statistic in (("median", median), ("p95", p95)):
+                ratios = [100 * (statistic(a) / statistic(b) - 1)
+                          for a, b in zip(samples["current"], samples["baseline"], strict=True)]
+                print(shape, mode, label, f"paired change {median(ratios):+.2f}%, "
+                      f"lower in {sum(x < 0 for x in ratios)}/{len(ratios)}")
+
+
+def p95(values):
+    return sorted(values)[math.ceil(len(values) * 0.95) - 1]
 
 
 def main():

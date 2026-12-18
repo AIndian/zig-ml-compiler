@@ -30,6 +30,22 @@ def validate(rows, rep):
         expected = common.rotate(MODES, rep * 5 + SHAPES.index(shape))
         if row["warmups"] != 20 or [r["mode"] for r in row["results"]] != expected:
             raise ValueError(f"Wrong warmup count or mode order for {shape}")
+        decision = row["decision"]
+        if (decision["reason"] != "measured" or not decision["cache_hit"]
+                or min(decision["cpu_ns"], decision["cuda_ns"]) <= 0
+                or decision["device"] != ("cuda" if decision["cuda_ns"] < decision["cpu_ns"] else "cpu")):
+            raise ValueError(f"Invalid cached device decision for {shape}")
+        for key, limit in (("tuning", 8 * 1024 * 1024), ("zero_budget", 0)):
+            report = row[key]
+            count = report["count"]
+            workspace = report["workspace_bytes"][:count]
+            times = report["median_ns"][:count]
+            if (not 1 <= count <= 4 or len(times) != count or len(workspace) != count
+                    or min(workspace) < 0 or max(workspace) > limit
+                    or min(times) <= 0 or report["selected"] != times.index(min(times))):
+                raise ValueError(f"Invalid {key} report for {shape}")
+            if key == "tuning" and row["workspace_bytes"] != workspace[report["selected"]]:
+                raise ValueError(f"Wrong selected workspace for {shape}")
         for r in row["results"]:
             mode = r["mode"]
             wall, events = r["samples_ns"], r["events_ns"]
@@ -79,9 +95,14 @@ def summarize(records):
                       f"p99 {p99/1e3:.3f} examples/s {rate:,}")
         # Compare dispatch to the faster of the same two host paths it can choose.
         overhead = []
+        relative_rate = []
         for row in rows:
+            means = {r["mode"]: statistics.mean(r["samples_ns"]) for r in row["results"]}
+            relative_rate.append(100 * means["direct"] / means["tuned"])
             med = {r["mode"]: statistics.median(r["samples_ns"]) for r in row["results"]}
             overhead.append(100 * (med["auto"] / min(med["cpu"], med["host"]) - 1))
+        print("  tuned as a share of direct throughput, median of process ratios "
+              f"{statistics.median(relative_rate):.2f}%")
         print(f"  auto vs faster CPU/host, median paired change {statistics.median(overhead):+.2f}%, "
               f"within 10% in {sum(p <= 10 for p in overhead)}/{len(overhead)} processes")
 

@@ -1,8 +1,8 @@
 # Running Zig ML graphs on NVIDIA GPUs
 
-[Quick start](../README.md#run-the-same-model-on-nvidia-cuda) · [Code walkthrough](WALKTHROUGH.md) · [Measured results](../benchmarks/V03.md)
+[Quick start](../README.md#run-the-same-model-on-nvidia-cuda) · [Code walkthrough](WALKTHROUGH.md) · [Measured results](../benchmarks/V04.md)
 
-Use the CPU for the default build. Pass `-Dcuda=true` to expose `ml.cuda` and the GPU commands. Both backends take a verified schedule from `ml.compile`, `ml.compileGraph` or `ml.GraphPlan(capacity).init`. The CUDA preparation step picks algorithms, uploads the parameters and makes a GPU model. No code in this version automatically picks a device for you.
+Use the CPU for the default build. Pass `-Dcuda=true` to expose `ml.cuda` and the GPU commands. Both backends take a verified schedule from `ml.compile`, `ml.compileGraph` or `ml.GraphPlan(capacity).init`. The CUDA preparation step picks algorithms, uploads the parameters and makes a GPU model. Fixed models can also opt into [measured selection](#choosing-a-device).
 
 ## Setup and checks
 
@@ -22,7 +22,7 @@ zig build cuda-run -Dcuda=true
 zig build cuda-bench -Dcuda=true -Doptimize=fast
 ```
 
-The CPU suite has 19 tests. `cuda-check` compiles the GPU programs and tests without running them, so ordinary CI hosts need no toolkit or GPU. The two `test -Dcuda=true` commands also run nine hardware tests. Use `cuda-test` for just those tests. To run NVIDIA's device memory checker, make `compute-sanitizer` available on your path, then run the following commands. On Windows the installed executable ends in `.exe`.
+The CPU suite has 20 tests. `cuda-check` compiles the GPU programs and tests without running them, so ordinary CI hosts need no toolkit or GPU. The two `test -Dcuda=true` commands also run the 17-test CUDA suite. Use `cuda-test` for just those tests. To run NVIDIA's device memory checker, make `compute-sanitizer` available on your path, then run the following commands. On Windows the installed executable ends in `.exe`.
 
 ```sh
 zig build cuda-test-bin -Dcuda=true
@@ -33,7 +33,7 @@ compute-sanitizer --tool memcheck --leak-check full --error-exitcode 77 ./zig-ou
 
 A model with `M` inputs of width `K` and `N` output features stores its numbers in rows. The [matrix multiplication code](../src/cuda/gemm.zig) views those bytes as columns in reverse order of operands. This computes `Yᵀ = Wᵀ Xᵀ` with dimensions `[N,K] × [K,M]`. No transpose copy is necessary. Each of the `N` rows of this view gets the bias for one original output column.
 
-[cuBLASLt](https://docs.nvidia.com/cuda/cublas/index.html#cublasltmatmul) is NVIDIA's configurable matrix multiplication library. An **epilogue** applies bias, ReLU or both as the product is written. The compiler requests full FP32 computation with `CUBLAS_COMPUTE_32F_PEDANTIC`. It describes the alignment of each subrange, asks the library for up to eight algorithm candidates and keeps the first successful choice within the workspace limit. This is a heuristic selection. The implementation does no timed tuning.
+[cuBLASLt](https://docs.nvidia.com/cuda/cublas/index.html#cublasltmatmul) is NVIDIA's configurable matrix multiplication library. An **epilogue** applies bias, ReLU or both as the product is written. By default the compiler requests full FP32 computation with `CUBLAS_COMPUTE_32F_PEDANTIC`. It describes the alignment of each subrange, asks the library for up to eight algorithm candidates and keeps the first successful choice within the workspace limit. A heuristic is the library’s estimate of which algorithm will work well. To measure the alternatives during preparation, enable [tuning](#tuning-and-precision).
 
 When the library cannot prepare the fused operation, Zig requests a plain product and launches the [pointwise kernel](../src/cuda/pointwise.ptx) on the same stream. This small PTX program also handles standalone bias, ReLU and residual addition. PTX is NVIDIA's virtual instruction set. The driver translates it on demand. Each thread handles one element, with a bounds check for the last block. A period of zero skips addition, a column count repeats the bias, and a full tensor length adds another tensor. Use `.{ .fuse = false }` in `cuda.prepare` to force separate processing of a product's epilogue. A missing plain algorithm or execution failure returns an error.
 
@@ -65,9 +65,58 @@ For GPU data owned by another library, use `enqueueDevice(input, output)` betwee
 
 If execution fails, the request drains its stream and enters a failed state. Destroy it before retrying. Successful calls reuse the buffers. Two requests can submit work against one prepared model using distinct streams. The [integration tests](../tests/cuda.zig) complete them in reverse order. Actual hardware overlap depends on scheduling and transfer behavior.
 
+## Choosing a device
+
+For a fixed FP32 model with host data, [Auto](../src/cuda/auto.zig) runs the whole graph on one device. The following code uses the [residual example](../README.md#compile-a-residual-graph) inside a function with `init: std.process.Init`. Keep the runner at a stable address and keep `params` immutable. Its references remain live until `deinit`. Give each concurrent caller a separate runner.
+
+```zig
+var api = try ml.cuda.Api.open();
+defer api.close();
+const Auto = ml.cuda.Auto(Residual);
+var cache: Auto.Cache = .{};
+var runner: Auto = .{};
+defer runner.deinit();
+try runner.init(init.io, &api, &params, &x, &cache, .{});
+try runner.run(&x, &scratch, &y);
+```
+
+- **Calibration** uses the sample `x` for three warmups and 15 timed pairs in alternating order. It checks finite outputs against the CPU with absolute tolerance `1e-5` plus relative tolerance `1e-4`. CUDA must win on median wall time including transfers. Inspect `runner.decision` for `device`, `reason`, `cpu_ns`, `cuda_ns` and `cache_hit`. The measured times describe calibration.
+- **Reuse** the initialized runner for subsequent inputs. The caller-owned cache remembers one measured choice per instance. The type fixes the graph and shape. The key checks device ordinal, compute capability, driver, runtime and cuBLASLt versions and both memory limits. A GPU cache hit still prepares weights and a request. Use `cache.clear()` when load, weights or deployment conditions change. No cache is written to disk.
+- **Fallback** is CPU on a cache miss with a null sample, an unavailable GPU, insufficient memory or a failed numerical check. To support a missing CUDA installation, handle `Api.open` errors in the caller and pass `null` instead of `&api`. Inspect `runner.cause` and `runner.diagnostic` for setup failures. GPU execution errors propagate once inference starts.
+- **Memory** is checked again before preparing a GPU runner. `device_limit` bounds the explicit parameter, input, output, scratch and workspace bytes. The check reserves room for the allowed workspace even if the selected algorithm needs less. Leave additional room for driver and library state.
+
+Use explicit placement for runtime plans, resident inputs, replay, timed tuning and FP16. The measurements in [V04](../benchmarks/V04.md) show why placement depends on both dimensions and where the data starts.
+
+## Replaying a request
+
+After creating a request, upload a representative input. `capture` first runs a warmup, records the GPU operations and creates a reusable CUDA Graph executable. That executable refers to this request’s fixed buffers. Capture belongs outside the timed loop.
+
+```zig
+try request.upload(&x);
+try request.capture();
+try request.begin();
+try request.enqueueReplay();
+try request.finish();
+try request.download(&y);
+```
+
+Upload a new input before the next `begin` to change the data. Repeat `begin` through `finish` to reuse the same data. Repeating `capture` reuses the executable. Calling `deinit` releases it with the request. If optional graph symbols are absent, `capture` returns `CudaGraphsUnavailable` and ordinary `enqueue` remains available. [Replay tests](../tests/replay.zig) cover fresh inputs, concurrent requests, missing symbols and cleanup on capture failures.
+
+## Tuning and precision
+
+Use the fourth argument of `ml.cuda.prepare` to opt into each experiment separately.
+
+| Option | Behavior and cost |
+| --- | --- |
+| `.{ .tune = true }` | The [tuner](../src/cuda/tune.zig) considers up to four supported configurations from the heuristic list within the workspace budget. It checks the candidates on a deterministic input against the first candidate, then times five rotating rounds of eight launches each. The prepared model keeps the lowest median and a per-product `tuning` report with IDs, workspace sizes, timings and selected index. Configurations may share an ID. |
+| `.{ .tune = true, .workspace_limit = 0 }` | Consider only algorithms needing zero library workspace. The tuner still allocates temporary input, output and reference buffers. Preparation can fail if the budget leaves no suitable algorithm. |
+| `.{ .precision = .fp16 }` | Round both matrix operands to 16-bit floats. cuBLASLt accumulates in FP32. Bias, residuals, outputs and the public tensor format stay FP32. Preparation rejects nonfinite matrix weights and magnitudes above 65,504. |
+
+FP16 uses the original parameter offsets. [Preparation](../src/cuda.zig) packs the rounded weights into their original slots, preserving the size of the parameter allocation. The [conversion kernel](../src/cuda/cast.ptx) narrows the input before each product. Each request adds two bytes per element of the largest product input. Large activations can overflow during conversion. Test the range and accuracy of each model, including intermediate results. [Optimization tests](../tests/optimization.zig) check rounding, bias precision, tuning with no workspace and device fallback.
+
 ## Limits and troubleshooting
 
 - `ml.GraphPlan.init` is the CPU schedule builder. Its legacy `.device = .cuda` option still returns `UnsupportedDevice`. Build a normal plan, then call `ml.cuda.prepare` to bind it to the GPU. This separates CPU calls from device resource ownership.
-- The input, weights and outputs are two-dimensional, row-major FP32 tensors. Matrix dimensions must fit a positive signed 32-bit integer. Each scheduled result is limited to 2³² − 1 elements. The CPU shape and buffer checks still apply.
-- A missing driver, runtime, library or symbol fails at `Api.open`. A missing device fails at preparation. Inspect the Zig error and diagnostic for unsupported shapes, algorithm selection, allocation or launch failures. Asynchronous failures may surface at a later synchronization.
-- The [Zig benchmark](../src/cuda_bench.zig) emits JSON with event and wall timings. The [collector](../benchmarks/cuda_collect.py) checks sample counts, order and checksums. The [trace extractor](../benchmarks/trace.py) checks the two-layer Nsight export. The [report](../benchmarks/V03.md) includes commands and raw results.
+- The public model uses two-dimensional, row-major FP32 tensors. Matrix dimensions must fit a positive signed 32-bit integer. Each scheduled result is limited to 2³² − 1 elements. The CPU shape and buffer checks still apply.
+- A missing driver, runtime, library or required symbol fails at `Api.open`. A missing device fails at preparation. Inspect the Zig error and diagnostic for unsupported shapes, algorithm selection, allocation or launch failures. Asynchronous failures may surface at a later synchronization.
+- The [Zig benchmark](../src/cuda_bench.zig) emits JSON with event and wall timings. The [collector](../benchmarks/cuda_collect.py) checks sample counts, order and checksums. The [trace extractor](../benchmarks/trace.py) checks the two-layer Nsight export. The [v0.4 report](../benchmarks/V04.md) includes commands and raw results for paired comparisons, tuning and replay.

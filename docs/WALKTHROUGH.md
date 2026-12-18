@@ -2,7 +2,7 @@
 
 [One-page PDF](COMPILER.pdf) · [Roadmap](../ROADMAP.md) · [Zig notation](#reading-zig) · [Roadmap glossary](#roadmap-glossary)
 
-Start with [the example](../src/main.zig). It takes two rows of numbers and predicts **7.5** for the first and **−2.5** for the second. This guide traces every operation, then explains how the compiler avoids storing unnecessary results. Source ranges refer to [the v0.3 development build](https://github.com/AIndian/zig-ml-compiler/tree/9b6d479).
+Start with [the example](../src/main.zig). It takes two rows of numbers and predicts **7.5** for the first and **−2.5** for the second. This guide traces every operation, then explains how the compiler avoids storing unnecessary results. Source ranges refer to [the v0.4 development build](https://github.com/AIndian/zig-ml-compiler/tree/27cae93).
 
 ## What gets compiled?
 
@@ -74,7 +74,7 @@ The demo's first product starts at parameter index 0 and its bias at 6. The seco
 
 - **Static execution.** [`specialize`](../src/backend.zig#L109) returns a type with `plan`, `kernel_count` and the four buffer lengths. The generated `run` expands the schedule with `inline for`. For one output, `output_shape` is its matrix shape. For multiple outputs it is `null`. Read each requested tensor's shape and `output_offset` from `Model.plan.tensors[id]`.
 - **Runtime execution.** `try ml.GraphPlan(32).init(graph, .{})` verifies a graph of up to 32 nodes and returns a self-contained plan. The caller can discard the node list after planning. Size the buffers using the length fields. Call `try plan.run(input, params, scratch, output)`. [Runtime checks](../src/plan.zig#L179) verify exact input, parameter and output lengths, minimum scratch length and overlap before writing. Reuse a plan for new data with the same shape. Prepare a new plan if dimensions change.
-- **Limits.** Plan memory scales with the chosen capacity, separately from inference scratch. Choose a realistic bound, especially for stack storage. Forward-reference scheduling and storage allocation can each take quadratic time in the worst case. Both backends accept one external input and two-dimensional row-major `f32` tensors. Use [CUDA preparation](CUDA.md) for GPU execution. Half precision and column-major model storage still return errors.
+- **Limits.** Plan memory scales with the chosen capacity, separately from inference scratch. Choose a realistic bound, especially for stack storage. Forward-reference scheduling and storage allocation can each take quadratic time in the worst case. Both backends accept one external input and two-dimensional row-major `f32` tensors. Use [CUDA preparation](CUDA.md) for GPU execution. Column-major model storage and external FP16 tensors are unsupported. GPU multiplication can [round its operands internally](CUDA.md#tuning-and-precision).
 
 ### Reading the plan dump
 
@@ -100,9 +100,9 @@ Run `zig build plan`. [`inspect.zig`](../src/inspect.zig) prints the following s
 
 [`src/cpu.zig`](../src/cpu.zig) contains the numerical routine. A **CPU** is the central processing unit. **SIMD** means single instruction, multiple data. It can perform the same arithmetic on several numbers together. Each position in a vector is called a **lane**. A **scalar** is one number.
 
-- [Lines 1–33](../src/cpu.zig#L1-L33) choose a suggested vector width for the compilation target, with a fallback of four. `m` is the number of input rows, `k` the number of features being summed and `n` the output width. `[m,k] × [k,n]` produces `[m,n]`. `full_cols = n − n % lanes` counts columns covered by complete vectors.
-- [Lines 35–48](../src/cpu.zig#L35-L48) select an input row and output row. Each step repeats one input value across all lanes, loads neighboring weights from row `p` and accumulates products. Each lane computes one output column. Bias and ReLU run before a single store. Consecutive weights sit next to each other in memory.
-- [Lines 50–58](../src/cpu.zig#L50-L58) handle the **tail**, any columns left after full vectors. With four lanes and eleven outputs, two groups cover eight columns and three scalar steps finish the row. The small demo may use only this scalar loop.
+- [Lines 1–38](../src/cpu.zig#L1-L38) choose a vector width for the target, falling back to four lanes. `m` is the number of input rows, `k` the number of features being summed and `n` the output width. `[m,k] × [k,n]` produces `[m,n]`. A **tile** is the rectangle of results computed together. Each tile spans two vectors across and either eight rows with at least 16 lanes or four rows otherwise.
+- [Lines 40–67](../src/cpu.zig#L40-L67) load two vectors of neighboring weights for each feature. Each row broadcasts its feature value across the lanes and updates two running sums. Reusing the loaded weights across rows saves memory reads. Each result still sums the features in order, then adds optional bias, applies optional ReLU and writes once.
+- [Lines 69–96](../src/cpu.zig#L69-L96) handle the **tail**, any rows or columns left after full tiles. Remaining rows start at column zero. Completed row tiles skip columns already written. With four lanes and eleven outputs, two groups cover eight columns and three scalar steps finish the row. The small demo may use only this scalar loop.
 
 ## 5. Read the benchmark and tests
 
@@ -125,8 +125,9 @@ A **checksum** is a quick summary. Swapping two predictions preserves their sum,
 | [root.zig 32](../src/root.zig#L32) | A single fused layer consumed scratch, mishandled duplicate ReLU or produced the wrong values. |
 | [root.zig 47](../src/root.zig#L47) | Alternating buffers, parameter offsets or a second call using the same scratch produced stale results. |
 | [root.zig 69](../src/root.zig#L69) | A wider layer late in a two-row network needed more live storage than planned. |
-| [cpu.zig 60](../src/cpu.zig#L60) | A narrow, full-vector or mixed-width product differed from simple scalar loops for one of four bias/activation combinations. |
-| [cpu.zig 91](../src/cpu.zig#L91) | Adding bias too early lost it during cancellation. In `f32`, adding 1 to `10²⁰` can round away. Summing `10²⁰` and `−10²⁰` first preserves the later bias of 1. |
+| [cpu.zig 98](../src/cpu.zig#L98) | A narrow, full-vector or mixed-width product differed from simple scalar loops for one of four bias/activation combinations. |
+| [cpu.zig 129](../src/cpu.zig#L129) | Adding bias too early lost it during cancellation. In `f32`, adding 1 to `10²⁰` can round away. Summing `10²⁰` and `−10²⁰` first preserves the later bias of 1. |
+| [cpu.zig 141](../src/cpu.zig#L141) | A full tile, a partial row or a partial column differed from a scalar result. |
 | [plan.zig 222](../src/plan.zig#L222) | The compiler missed an empty dimension or incompatible inner width across 128 seeded trials. |
 | [reference.zig 46](../tests/reference.zig#L46) | A hand-computed 3×5×7 layer was wrong, or its first output failed to expose deliberately reversed bias. |
 | [reference.zig 96](../tests/reference.zig#L96) | The compiled result diverged from independent, unfused 64-bit calculations on a generated graph. |
@@ -139,7 +140,7 @@ The [reference interpreter](../tests/reference.zig#L6-L39) alternates two arrays
 
 ## 6. Build and repository files
 
-The [CUDA guide](CUDA.md) covers every GPU source file, the nine additional hardware tests, device memory and the commands to reproduce the transfer trace.
+The [CUDA guide](CUDA.md) covers every GPU source file, the 17-test CUDA suite, device memory and the commands to reproduce the transfer trace.
 
 | File | Why it exists |
 | --- | --- |
@@ -149,7 +150,7 @@ The [CUDA guide](CUDA.md) covers every GPU source file, the nine additional hard
 | [.gitignore](../.gitignore) | Keeps the two possible local compiler cache directories, `zig-out/` build products and the local `.tools/` installation out of Git. A cache stores reusable results to speed up later builds. |
 | [.gitattributes](../.gitattributes) | Git detects text and uses LF (line feed) endings. This reduces Windows and Linux line-ending differences. |
 | [tests/reference.zig](../tests/reference.zig) | The correctness oracle, a slower independent calculation used to check the optimized math. |
-| [.github/workflows/zig.yml](../.github/workflows/zig.yml) | Continuous integration runs CPU tests, demos and smoke benchmarks on Windows and Linux. It compiles the CUDA modules on both hosts. GPU execution is tested separately. |
+| [.github/workflows/zig.yml](../.github/workflows/zig.yml) | Continuous integration runs CPU tests, demos and smoke benchmarks on Windows and Linux. It compiles the CUDA modules on both hosts and the OpenBLAS comparison on Linux. GPU execution is tested separately. |
 | [benchmarks/collect.py](../benchmarks/collect.py) | A Linux driver that builds executables, rotates process order, records memory and checks FP32 results against exact integer arithmetic. |
 | [benchmarks/ox_dense.ml](../benchmarks/ox_dense.ml) | An independent eight-lane OxCaml implementation of the 16×128×128 case for comparison. |
 | [benchmarks/clock.c](../benchmarks/clock.c) | Exposes the monotonic system clock to OxCaml and aborts if a required SIMD instruction fails to lower. |
@@ -157,6 +158,13 @@ The [CUDA guide](CUDA.md) covers every GPU source file, the nine additional hard
 | [benchmarks/V02.md](../benchmarks/V02.md), [dense samples](../benchmarks/v0.2-linux.json) and [residual samples](../benchmarks/v0.2-residual.json) | Compare v0.2 with v0.1 and OxCaml under the same conditions, then measure the impact of graph optimization. |
 | [benchmarks/V03.md](../benchmarks/V03.md), [GPU and host timings](../benchmarks/v0.3-cuda.json), [CPU comparison](../benchmarks/v0.3-linux.json) and [timeline](../benchmarks/v0.3-timeline.csv) | Document v0.3 latency, throughput, copy traffic and comparison with v0.2 and OxCaml. |
 | [README.md](../README.md) | Quick start, model declaration and current scope. |
+| [src/bench_reference.zig](../src/bench_reference.zig) | Computes expected values from a repeating integer pattern. Before measurement, filling GPU output with invalid numbers exposes a missing write. |
+| [src/cuda_bench.zig](../src/cuda_bench.zig), [cuda_collect.py](../benchmarks/cuda_collect.py) and [compare_cuda.py](../benchmarks/compare_cuda.py) | Time CPU, GPU and queued work. Validate the samples and compare alternating builds from two commits. |
+| [src/tune_bench.zig](../src/tune_bench.zig) and [tune_collect.py](../benchmarks/tune_collect.py) | Separate calibration from timed calls. Compare the cached choice, tuned products, direct library calls, replay and FP16. |
+| [src/cuda_demo.zig](../src/cuda_demo.zig) and [trace.py](../benchmarks/trace.py) | Run the two-layer network and check an Nsight trace for extra transfers and the graph node sequence. |
+| [src/blas_bench.zig](../src/blas_bench.zig) and [blas_collect.py](../benchmarks/blas_collect.py) | Compare the CPU layer with OpenBLAS on one Linux CPU, including bias and ReLU. |
+| [src/accuracy.zig](../src/accuracy.zig) and [accuracy.py](../benchmarks/accuracy.py) | Python trains two classifiers and writes a test fixture. Zig runs the weights on CUDA. Python checks the scores and predicted classes. |
+| [benchmarks/V04.md](../benchmarks/V04.md) | Reports measured improvements, regressions, accuracy limits and links to all v0.4 samples. |
 | [ROADMAP.md](../ROADMAP.md) | Proposed milestones, benchmarks, tests and release decisions. |
 | [docs/COMPILER.pdf](COMPILER.pdf) | A printable one-page explanation of the demo and file map. |
 | [docs/WALKTHROUGH.md](WALKTHROUGH.md) | This guide connects the source to the calculations and defines the vocabulary. |
@@ -170,7 +178,7 @@ zig build test
 zig build bench -Doptimize=fast
 ```
 
-The first command installs the demo into `zig-out/bin`. The next runs it, the third checks the 19 CPU test blocks, and the last times an optimized executable. The build **target** selects the system and processor. The **optimization mode** controls how aggressively Zig optimizes the generated instructions. Run debug tests as well as optimized tests.
+The first command installs the demo into `zig-out/bin`. The next runs it, the third checks the 20 CPU tests, and the last times an optimized executable. The build **target** selects the system and processor. The **optimization mode** controls how aggressively Zig optimizes the generated instructions. Run debug tests as well as optimized tests.
 
 ## Reading Zig
 
@@ -207,6 +215,9 @@ These terms cover the graph implementation and proposed work. The CPU path is al
 | ID, producer, consumer, dependency | An identifier names a value. A producer creates it and a consumer reads it. The consumer depends on the producer finishing first. A cycle would make a step depend on itself. |
 | Scheduler, lifetime, residual block | A scheduler orders work. A lifetime spans the period a value must remain available. A residual block adds an earlier input back into a later result, extending its lifetime. |
 | GPU, host, device, resident | A graphics processing unit runs many operations in parallel. Host means the CPU side and system memory. Device means the GPU side. Resident data is already in the memory where it will be used. |
+| Calibration, dispatch, cache hit | Time a representative input, choose where to run a graph, then reuse the saved choice when its key matches. |
+| BLAS, SGEMM | Basic Linear Algebra Subprograms define common math routines. SGEMM multiplies single-precision matrices. |
+| Logit, accuracy, agreement, RMS | A logit is a score before conversion to probability. Accuracy counts correct labels. Agreement counts matching predictions. Root mean square (RMS) is the square root of the mean of squared values. |
 | CUDA, toolkit, driver, compute capability | CUDA is NVIDIA's GPU programming platform. Its toolkit contains development tools and libraries. The driver communicates with the GPU. Compute capability identifies a generation of hardware features. |
 | GEMM, cuBLASLt, epilogue | General matrix multiplication can scale and combine a product with another matrix. cuBLASLt is NVIDIA's configurable matrix library. An epilogue is the final operation applied before output is written, such as bias and ReLU. |
 | Layout, stride, column-major | Layout describes memory order. A stride is the distance between successive entries along an axis. Column-major storage puts consecutive entries of each column together. |
