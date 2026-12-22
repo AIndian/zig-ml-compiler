@@ -1,0 +1,204 @@
+"""Run a Zig stress worker, persist its evidence, and reject incomplete runs."""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import queue
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+DAY = 86_400
+LIMIT = 128 << 20
+RSS_LIMIT = 1024 << 20
+RSS_GROWTH = 64 << 20
+SHAPES = [(3, 5, 7, False), (17, 127, 131, False), (16, 128, 128, True),
+          (256, 128, 128, True), (64, 512, 512, False)]
+
+
+def utc():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def peak_bytes(child):
+    if os.name == "nt":
+        sys.path.insert(0, str(ROOT / "benchmarks"))
+        try:
+            from cuda_collect import peak_bytes as query
+        finally:
+            sys.path.pop(0)
+        return query(child)
+    if sys.platform.startswith("linux"):
+        try:
+            for line in Path(f"/proc/{child.pid}/status").read_text().splitlines():
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) * 1024
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+    return None
+
+
+def check_setup(record, duration, interval):
+    require(record["event"] == "ready" and record["seconds"] == duration
+            and record["interval"] == interval, "worker configuration mismatch")
+    require([(s["m"], s["k"], s["n"], s["residual"]) for s in record["shapes"]] == SHAPES,
+            "unexpected model set")
+    require((record["cpu_per_round"], record["cuda_per_round"], record["warmups"],
+             record["selection"], record["precision"]) == (1, 2, 20, "explicit", "fp32"),
+            "incorrect workload")
+    require(record["limit_per_backend"] == LIMIT and 0 < record["host_bytes"] <= LIMIT
+            and 0 < record["device_bytes"] <= LIMIT, "explicit memory limit exceeded")
+    require(0 < record["peak_rss"] <= RSS_LIMIT, "invalid process high-water mark")
+
+
+def check_progress(row, ready, previous):
+    require(row["event"] == "progress", "unexpected worker event")
+    require(row["host_bytes"] == ready["host_bytes"] and row["device_bytes"] == ready["device_bytes"],
+            "explicit memory changed after warmup")
+    require(previous.get("peak_rss", ready["peak_rss"]) <= row["peak_rss"] <= min(RSS_LIMIT, ready["peak_rss"] + RSS_GROWTH),
+            "process memory budget exceeded")
+    require(row["rounds"] > previous["rounds"] and row["elapsed_ns"] > previous["elapsed_ns"],
+            "worker stopped making progress")
+    require(row["elapsed_ns"] - previous["elapsed_ns"] <= (ready["interval"] + 30) * 10**9,
+            "missing interval")
+    elements = 0
+    for i, (entry, (m, _, n, _)) in enumerate(zip(row["totals"], SHAPES, strict=True)):
+        require(entry["rounds"] * len(SHAPES) == row["rounds"], "unbalanced shapes")
+        require(entry["checked"] == entry["rounds"] * m * n * 3, "wrong output count")
+        elements += entry["checked"]
+        for field in ("cpu_ns", "cuda_event_ns", "concurrent_wall_ns"):
+            require(entry[field] >= (previous["totals"][i][field] if "totals" in previous else 0),
+                    "nonmonotonic timings")
+    require(elements == row["checked"], "unverified outputs")
+
+
+def check_exit(end, last, seconds):
+    require(end["event"] == "complete" and end["error_name"] is None, "worker did not complete")
+    require(end["elapsed_ns"] >= seconds * 10**9 and all(end[k] == last[k]
+            for k in ("elapsed_ns", "rounds", "checked")), "incomplete duration or counts")
+    require(end["host_outstanding_bytes"] == end["device_outstanding_bytes"] == end["fallbacks"] == 0,
+            "leak or fallback")
+    require(end["device_allocations"] > 0 and end["pinned_allocations"] > 0, "missing allocation accounting")
+
+
+def verify(path, require_day=False):
+    with path.open(encoding="utf-8") as f:
+        records = [json.loads(line) for line in f]
+    require(len(records) >= 5, "incomplete evidence")
+    meta, ready, *updates, end, status = records
+    seconds = meta["seconds"]
+    require(meta["event"] == "start" and 1 <= seconds <= DAY and 1 <= meta["interval"] <= min(300, seconds),
+            "invalid run metadata")
+    require(not require_day or seconds == DAY, "a full day is required")
+    check_setup(ready, seconds, meta["interval"])
+    require(len(updates) == (seconds + meta["interval"] - 1) // meta["interval"],
+            "wrong checkpoint count")
+    prev = {"elapsed_ns": 0, "rounds": 0}
+    for index, row in enumerate(updates, 1):
+        due = min(seconds, index * meta["interval"]) * 10**9
+        require(due <= row["elapsed_ns"] <= due + 30 * 10**9, "checkpoint off schedule")
+        check_progress(row, ready, prev)
+        prev = row
+    check_exit(end, prev, seconds)
+    require(status["worker_sha256"] == meta["worker_sha256"], "worker binary changed")
+    require(status["event"] == "exit" and status["code"] == 0
+            and status["duration_ns"] >= seconds * 10**9, "worker exited early or failed")
+    require(prev["peak_rss"] <= end["peak_rss"] <= status["peak_rss"] <= min(RSS_LIMIT, ready["peak_rss"] + RSS_GROWTH),
+            "peak RSS too high")
+    return dict(revision=meta["revision"], passed=True, full_day=seconds == DAY,
+                seconds=round(end["elapsed_ns"] / 1e9, 4), checkpoints=len(updates),
+                cpu_requests=end["rounds"], gpu_requests=end["rounds"] * 2,
+                checked=end["checked"], host_bytes=ready["host_bytes"],
+                device_bytes=ready["device_bytes"], peak_rss=status["peak_rss"],
+                warmed_rss_growth=status["peak_rss"] - ready["peak_rss"])
+
+
+def run(args):
+    worker = args.worker.resolve(strict=True)
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    if subprocess.check_output(["git", "status", "--porcelain", "--", "src", "build.zig",
+                                "build.zig.zon", "scripts/soak.py", "benchmarks/cuda_collect.py"], cwd=ROOT):
+        raise RuntimeError("Commit the worker sources before collecting qualification evidence")
+    seconds, interval = args.seconds, args.interval
+    require(1 <= seconds <= DAY and 1 <= interval <= min(300, seconds), "invalid duration or interval")
+    with args.file.open("x", encoding="utf-8", newline="\n") as out:
+        def record(row):
+            print(json.dumps(dict(row, utc=utc()), allow_nan=False, separators=(",", ":")), file=out, flush=True)
+            os.fsync(out.fileno())
+
+        digest = hashlib.sha256(worker.read_bytes()).hexdigest()
+        record(dict(event="start", seconds=seconds, interval=interval, revision=revision,
+                    worker_sha256=digest, os=platform.platform(),
+                    rss_limit=RSS_LIMIT, growth_limit=RSS_GROWTH))
+        first = time.monotonic_ns()
+        flags = subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
+        with subprocess.Popen([worker, str(seconds), str(interval)], stdout=subprocess.PIPE,
+                              creationflags=flags) as proc:
+            lines = queue.Queue()
+            def receive():
+                for data in proc.stdout:
+                    lines.put(data)
+                lines.put(None)
+            threading.Thread(target=receive, daemon=True).start()
+            peak = 0
+            ready = end = None
+            prev = {"elapsed_ns": 0, "rounds": 0}
+            try:
+                while True:
+                    data = lines.get(timeout=interval + 90)
+                    if data is None:
+                        break
+                    row = json.loads(data)
+                    peak = max(peak, peak_bytes(proc) or 0)
+                    row["peak_rss"] = peak
+                    record(row)
+                    require(end is None, "data after completion")
+                    if ready is None:
+                        check_setup(row, seconds, interval)
+                        ready = row
+                    elif row["event"] == "progress":
+                        check_progress(row, ready, prev)
+                        prev = row
+                    else:
+                        check_exit(row, prev, seconds)
+                        end = row
+                code = proc.wait(timeout=30)
+                record(dict(event="exit", code=code, peak_rss=max(peak, peak_bytes(proc) or 0),
+                            worker_sha256=hashlib.sha256(worker.read_bytes()).hexdigest(),
+                            duration_ns=time.monotonic_ns() - first))
+            except BaseException as exc:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                record(dict(event="aborted", reason=type(exc).__name__, code=proc.returncode))
+                raise
+    return verify(args.file, args.require_day)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("file", type=Path, help="new JSON Lines file, or existing file with --verify")
+    parser.add_argument("--worker", type=Path, default=ROOT / "zig-out/bin" / ("stress.exe" if os.name == "nt" else "stress"))
+    parser.add_argument("--seconds", type=int, default=DAY)
+    parser.add_argument("--interval", type=int, default=60)
+    parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--require-day", action="store_true")
+    args = parser.parse_args()
+    if args.require_day and not args.verify and args.seconds != DAY:
+        parser.error("--require-day needs 86400 seconds")
+    summary = verify(args.file, args.require_day) if args.verify else run(args)
+    print(json.dumps(summary, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

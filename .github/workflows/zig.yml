@@ -18,6 +18,8 @@ jobs:
         with:
           version: 0.17.1
       - run: zig fmt --check build.zig build.zig.zon src tests examples
+      - name: Test qualification tools
+        run: python -B -m unittest discover -s scripts
       - run: zig build test --summary all
       - run: zig build test -Doptimize=fast --summary all
       - name: Verify both predictions

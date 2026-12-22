@@ -1,0 +1,30 @@
+name: Nightly CUDA checks
+on:
+  schedule:
+    - cron: "37 8 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: zigml-nightly-cuda
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.repository == 'AIndian/zig-ml-compiler' && github.ref == 'refs/heads/main' && vars.ENABLE_GPU_CI == 'true'
+    runs-on: [self-hosted, windows, x64, zigml-cuda]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check preinstalled toolchain
+        shell: pwsh
+        run: |
+          if ((zig version) -ne (Get-Content .zigversion -Raw).Trim()) { throw 'Wrong Zig version' }
+          nvidia-smi --query-gpu=name,driver_version --format=csv
+      - run: zig build test -Dcuda=true --summary all
+      - run: zig build test -Dcuda=true -Doptimize=fast --summary all
+      - run: zig build stress-bin recovery-bin -Dcuda=true -Doptimize=fast
+      - run: py -3.13 -B scripts/soak.py smoke.jsonl --seconds 60 --interval 10
+      - run: py -3.13 -B scripts/recovery.py recovery.json
+      - run: compute-sanitizer --tool memcheck --leak-check full --error-exitcode 77 ./zig-out/bin/stress.exe 3 1

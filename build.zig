@@ -100,6 +100,8 @@ pub fn build(b: *std.Build) void {
         .{ .source = "src/inspect.zig", .name = "ml-plan", .step = "plan", .help = "Print residual and branching execution plans" },
         .{ .source = "src/bench.zig", .name = "ml-bench", .step = "bench", .help = "Time a fused dense layer" },
         .{ .source = "src/graph_bench.zig", .name = "graph-bench", .step = "graph-bench", .help = "Time residual execution" },
+        .{ .source = "src/stress.zig", .name = "stress", .step = "stress", .help = "Run checked CPU and concurrent GPU requests for a duration", .gpu = true },
+        .{ .source = "src/recovery.zig", .name = "recovery", .step = "recovery", .help = "Check a worker during simulated device loss or recovery", .gpu = true },
         .{ .source = "src/cuda_demo.zig", .name = "cuda-demo", .step = "cuda-run", .help = "Run the two-layer CUDA example", .gpu = true },
         .{ .source = "src/cuda_bench.zig", .name = "cuda-bench", .step = "cuda-bench", .help = "Time CPU and CUDA execution", .gpu = true },
         .{ .source = "src/accuracy.zig", .name = "accuracy", .step = "accuracy", .help = "Evaluate a packed classifier fixture", .gpu = true },
