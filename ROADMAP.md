@@ -83,6 +83,10 @@ Use a CPU profiler for cache and thread behavior, NVIDIA Nsight Systems for the 
 
 ### 0.5 · Load models and ship a stable interface
 
+**Implementation update, December 22, 2026.** The [v0.5 development build](https://github.com/AIndian/zig-ml-compiler/commit/73a3270) adds a bounded ONNX IR 9 / opset 13 reader written in Zig and a [versioned C interface](docs/DEPLOY.md) for CPU and CUDA. It accepts fixed FP32 dense networks, constant weights, restricted bias broadcasting and same-shape residuals. The [test and performance report](benchmarks/V05.md) covers four exported models, ONNX Runtime comparisons, resource limits, malformed inputs and clean installations. Both the C and Zig examples run from the installed tree. Deployment support is limited to the documented subset.
+
+The next milestone is release qualification. The 24-hour mixed-load test, device-loss recovery, hardware matrix, packaging, signing and rollback work remain open.
+
 Start with a documented [ONNX Gemm](https://onnx.ai/onnx/operators/onnx__Gemm.html), MatMul, Add and Relu subset for fixed shapes. Pin the supported operator version. Verify transpose flags, scaling and broadcast semantics. Return precise errors for unsupported cases. Limit input bytes, nesting, tensor count, dimensions and total memory before allocating. Disable external tensor files initially.
 
 Add a versioned C-compatible interface around Zig with explicit create, prepare, run, wait and destroy operations. Document who owns each buffer and how long it must remain valid. Include a Zig example and a minimal C caller. Keep platform-specific handles private.

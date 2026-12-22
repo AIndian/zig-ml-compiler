@@ -2,7 +2,7 @@
 
 [One-page PDF](COMPILER.pdf) · [Roadmap](../ROADMAP.md) · [Zig notation](#reading-zig) · [Roadmap glossary](#roadmap-glossary)
 
-Start with [the example](../src/main.zig). It takes two rows of numbers and predicts **7.5** for the first and **−2.5** for the second. This guide traces every operation, then explains how the compiler avoids storing unnecessary results. Source ranges refer to [the v0.4 development build](https://github.com/AIndian/zig-ml-compiler/tree/27cae93).
+Start with [the example](../src/main.zig). It takes two rows of numbers and predicts **7.5** for the first and **−2.5** for the second. This guide traces every operation, then explains how the compiler avoids storing unnecessary results. Source ranges refer to [the v0.5 development build](https://github.com/AIndian/zig-ml-compiler/tree/73a3270).
 
 ## What gets compiled?
 
@@ -53,7 +53,7 @@ The four arrays total **100 bytes** of numeric data. The demo prints only the 24
 
 A **graph** describes how calculations depend on one another. Each calculation is a **node**. An **edge** connects a result to its reader. A directed acyclic graph (DAG) allows branches and joins as long as no result depends on itself. The compiler's **intermediate representation** (IR) is the set of Zig types that describe these relationships.
 
-The original [`compile` function](../src/root.zig#L17-L22) accepts a chain. [`lower`](../src/plan.zig#L16-L32) turns each operation into a node reading the previous value. It keeps the older grammar, including the rule that bias must immediately follow a product. [`compileGraph`](../src/root.zig#L25-L30) accepts explicit edges. Both use [`GraphPlan`](../src/plan.zig#L36).
+The original [`compile` function](../src/root.zig#L18-L23) accepts a chain. [`lower`](../src/plan.zig#L16-L32) turns each operation into a node reading the previous value. It keeps the older grammar, including the rule that bias must immediately follow a product. [`compileGraph`](../src/root.zig#L26-L31) accepts explicit edges. Both use [`GraphPlan`](../src/plan.zig#L36).
 
 | Stage | What the code does | Why it matters |
 | --- | --- | --- |
@@ -61,7 +61,7 @@ The original [`compile` function](../src/root.zig#L17-L22) accepts a chain. [`lo
 | [Validation](../src/ir.zig#L67) | Check the node limit, input shape, references, type, layout and parameter lengths. A buffer must fit in addressable bytes. | Invalid nodes fail even if optimization would have removed them. |
 | [Shape inference](../src/ir.zig#L99) | Schedule nodes once their inputs have known sizes. If a pass makes no progress, report a cycle. Assign each requested output an offset in the result buffer. | Each producer runs before its readers. The caller selects the output order. |
 | [Reachability](../src/plan.zig#L72) | Trace dependencies backwards from outputs. Count readers of retained values. | Unused operations disappear. Their parameters keep their declared positions so the optimized and unoptimized plans take the same weights. |
-| [Fusion](../src/backend.zig#L23) | Combine a product with a following bias or ReLU only when the intermediate has one consumer and is not exported. | This avoids extra stores. Bias cannot move across ReLU because it may change the answer. |
+| [Fusion](../src/backend.zig#L24) | Combine a product with a following bias or ReLU only when the intermediate has one consumer and is not exported. | This avoids extra stores. Bias cannot move across ReLU because it may change the answer. |
 | [Lifetime analysis](../src/plan.zig#L113) | Walk the final schedule to find the last kernel that reads each tensor. | Storage can be reused once that reader finishes. |
 
 Choose at least one output and list each ID only once. The compiler concatenates results in the requested order. A graph can return its input by including ID 0. For example, a graph with no operations and `outputs = &.{0}` simply copies its input.
@@ -70,15 +70,15 @@ The demo's first product starts at parameter index 0 and its bias at 6. The seco
 
 ## 3. Generate the calls and reuse memory
 
-[`backend.zig`](../src/backend.zig) maps each step's input and result IDs to slots in the input, scratch or output buffers. [`apply`](../src/backend.zig#L73) selects the numerical routine. The kernel writes an exported result directly to its output slot. If the caller requests the input too, [`exportInput`](../src/backend.zig#L98) copies it to the designated range.
+[`backend.zig`](../src/backend.zig) maps each step's input and result IDs to slots in the input, scratch or output buffers. [`apply`](../src/backend.zig#L75) selects the numerical routine. The kernel writes an exported result directly to its output slot. If the caller requests the input too, [`exportInput`](../src/backend.zig#L100) copies it to the designated range.
 
-- **Static execution.** [`specialize`](../src/backend.zig#L109) returns a type with `plan`, `kernel_count` and the four buffer lengths. The generated `run` expands the schedule with `inline for`. For one output, `output_shape` is its matrix shape. For multiple outputs it is `null`. Read each requested tensor's shape and `output_offset` from `Model.plan.tensors[id]`.
+- **Static execution.** [`specialize`](../src/backend.zig#L111) returns a type with `plan`, `kernel_count` and the four buffer lengths. The generated `run` expands the schedule with `inline for`. For one output, `output_shape` is its matrix shape. For multiple outputs it is `null`. Read each requested tensor's shape and `output_offset` from `Model.plan.tensors[id]`.
 - **Runtime execution.** `try ml.GraphPlan(32).init(graph, .{})` verifies a graph of up to 32 nodes and returns a self-contained plan. The caller can discard the node list after planning. Size the buffers using the length fields. Call `try plan.run(input, params, scratch, output)`. [Runtime checks](../src/plan.zig#L179) verify exact input, parameter and output lengths, minimum scratch length and overlap before writing. Reuse a plan for new data with the same shape. Prepare a new plan if dimensions change.
 - **Limits.** Plan memory scales with the chosen capacity, separately from inference scratch. Choose a realistic bound, especially for stack storage. Forward-reference scheduling and storage allocation can each take quadratic time in the worst case. Both backends accept one external input and two-dimensional row-major `f32` tensors. Use [CUDA preparation](CUDA.md) for GPU execution. Column-major model storage and external FP16 tensors are unsupported. GPU multiplication can [round its operands internally](CUDA.md#tuning-and-precision).
 
 ### Reading the plan dump
 
-Run `zig build plan`. [`inspect.zig`](../src/inspect.zig) prints the following schedules using [`dump`](../src/backend.zig#L133). Offsets count floats starting at zero. `live_through` is inclusive and names the last internal use, or the producing step when there is no later reader. Exported results remain available to the caller.
+Run `zig build plan`. [`inspect.zig`](../src/inspect.zig) prints the following schedules using [`dump`](../src/backend.zig#L135). Offsets count floats starting at zero. `live_through` is inclusive and names the last internal use, or the producing step when there is no later reader. Exported results remain available to the caller.
 
 **Residual.** In `Y = ReLU(XW + b) + X`, the input skips ahead to the final addition. On two rows of two values, the unoptimized plan needs four steps and eight temporary floats. The optimized plan needs two steps and four floats. With the [test inputs](../tests/graph.zig), the output is `[2, 2, -3, 9]`. The negative value survives because the last addition happens after ReLU.
 
@@ -100,9 +100,9 @@ Run `zig build plan`. [`inspect.zig`](../src/inspect.zig) prints the following s
 
 [`src/cpu.zig`](../src/cpu.zig) contains the numerical routine. A **CPU** is the central processing unit. **SIMD** means single instruction, multiple data. It can perform the same arithmetic on several numbers together. Each position in a vector is called a **lane**. A **scalar** is one number.
 
-- [Lines 1–38](../src/cpu.zig#L1-L38) choose a vector width for the target, falling back to four lanes. `m` is the number of input rows, `k` the number of features being summed and `n` the output width. `[m,k] × [k,n]` produces `[m,n]`. A **tile** is the rectangle of results computed together. Each tile spans two vectors across and either eight rows with at least 16 lanes or four rows otherwise.
-- [Lines 40–67](../src/cpu.zig#L40-L67) load two vectors of neighboring weights for each feature. Each row broadcasts its feature value across the lanes and updates two running sums. Reusing the loaded weights across rows saves memory reads. Each result still sums the features in order, then adds optional bias, applies optional ReLU and writes once.
-- [Lines 69–96](../src/cpu.zig#L69-L96) handle the **tail**, any rows or columns left after full tiles. Remaining rows start at column zero. Completed row tiles skip columns already written. With four lanes and eleven outputs, two groups cover eight columns and three scalar steps finish the row. The small demo may use only this scalar loop.
+- [Lines 1–39](../src/cpu.zig#L1-L39) choose a vector width for the target, falling back to four lanes. `m` is the number of input rows, `k` the number of features being summed and `n` the output width. `[m,k] × [k,n]` produces `[m,n]`. A **tile** is the rectangle of results computed together. Each tile spans two vectors across and either eight rows with at least 16 lanes or four rows otherwise.
+- [Lines 41–69](../src/cpu.zig#L41-L69) load two vectors of neighboring weights for each feature. Each row broadcasts its feature value across the lanes and updates two running sums. Reusing the loaded weights across rows saves memory reads. Each result sums the features in order, scales the completed sum by `alpha` when requested, adds optional bias, applies optional ReLU and writes once.
+- [Lines 71–100](../src/cpu.zig#L71-L100) handle the **tail**, any rows or columns left after full tiles. Remaining rows start at column zero. Completed row tiles skip columns already written. With four lanes and eleven outputs, two groups cover eight columns and three scalar steps finish the row. The small demo may use only this scalar loop.
 
 ## 5. Read the benchmark and tests
 
@@ -122,12 +122,12 @@ A **checksum** is a quick summary. Swapping two predictions preserves their sum,
 | --- | --- |
 | [plan.zig 200](../src/plan.zig#L200) | Empty dimensions, incompatible shapes or oversized buffers escaped validation. |
 | [plan.zig 212](../src/plan.zig#L212) | The chain frontend accepted an empty operation list, a missing product, repeated bias or bias after ReLU. |
-| [root.zig 32](../src/root.zig#L32) | A single fused layer consumed scratch, mishandled duplicate ReLU or produced the wrong values. |
-| [root.zig 47](../src/root.zig#L47) | Alternating buffers, parameter offsets or a second call using the same scratch produced stale results. |
-| [root.zig 69](../src/root.zig#L69) | A wider layer late in a two-row network needed more live storage than planned. |
-| [cpu.zig 98](../src/cpu.zig#L98) | A narrow, full-vector or mixed-width product differed from simple scalar loops for one of four bias/activation combinations. |
-| [cpu.zig 129](../src/cpu.zig#L129) | Adding bias too early lost it during cancellation. In `f32`, adding 1 to `10²⁰` can round away. Summing `10²⁰` and `−10²⁰` first preserves the later bias of 1. |
-| [cpu.zig 141](../src/cpu.zig#L141) | A full tile, a partial row or a partial column differed from a scalar result. |
+| [root.zig 33](../src/root.zig#L33) | A single fused layer consumed scratch, mishandled duplicate ReLU or produced the wrong values. |
+| [root.zig 48](../src/root.zig#L48) | Alternating buffers, parameter offsets or a second call using the same scratch produced stale results. |
+| [root.zig 70](../src/root.zig#L70) | A wider layer late in a two-row network needed more live storage than planned. |
+| [cpu.zig 102](../src/cpu.zig#L102) | A narrow, full-vector or mixed-width product differed from simple scalar loops for one of four bias/activation combinations. |
+| [cpu.zig 133](../src/cpu.zig#L133) | Adding bias too early lost it during cancellation. In `f32`, adding 1 to `10²⁰` can round away. Summing `10²⁰` and `−10²⁰` first preserves the later bias of 1. |
+| [cpu.zig 145](../src/cpu.zig#L145) | A full tile, a partial row or a partial column differed from a scalar result. |
 | [plan.zig 222](../src/plan.zig#L222) | The compiler missed an empty dimension or incompatible inner width across 128 seeded trials. |
 | [reference.zig 46](../tests/reference.zig#L46) | A hand-computed 3×5×7 layer was wrong, or its first output failed to expose deliberately reversed bias. |
 | [reference.zig 96](../tests/reference.zig#L96) | The compiled result diverged from independent, unfused 64-bit calculations on a generated graph. |
@@ -140,17 +140,19 @@ The [reference interpreter](../tests/reference.zig#L6-L39) alternates two arrays
 
 ## 6. Build and repository files
 
+The [ONNX tests](../tests/onnx.zig) mutate serialized fields, truncate the demo at every byte and parse 4,096 random or modified inputs with a fixed allocator. They also check a cancellation case on CPU and CUDA. [C interface tests](../src/c_api.zig) check ABI versions, null and overlapping buffers, model ownership and the run/wait sequence.
+
 The [CUDA guide](CUDA.md) covers every GPU source file, the 17-test CUDA suite, device memory and the commands to reproduce the transfer trace.
 
 | File | Why it exists |
 | --- | --- |
-| [build.zig](../build.zig) | Defines `ml`, four CPU test roots and an optional CUDA test root. It wires the demos, plan inspector and benchmarks. Steps ending in `-bin` install executables for repeated runs. |
-| [build.zig.zon](../build.zig.zon) | Package metadata in Zig Object Notation. It sets the name, version `0.3.0-dev`, minimum Zig version, stable package identity (fingerprint) and included paths. The package list controls Zig distribution, independently of what Git tracks. |
+| [build.zig](../build.zig) | Defines `ml`, six test roots and an optional CUDA suite. It wires the demos, plan inspector, deployment artifacts and benchmarks. Steps ending in `-bin` install executables for repeated runs. |
+| [build.zig.zon](../build.zig.zon) | Package metadata in Zig Object Notation. It sets the name, version `0.5.0-dev`, minimum Zig version, stable package identity (fingerprint) and included paths. The package list controls Zig distribution, independently of what Git tracks. |
 | [.zigversion](../.zigversion) | Records `0.17.1` for developers and version managers. It does not install Zig. |
 | [.gitignore](../.gitignore) | Keeps the two possible local compiler cache directories, `zig-out/` build products and the local `.tools/` installation out of Git. A cache stores reusable results to speed up later builds. |
-| [.gitattributes](../.gitattributes) | Git detects text and uses LF (line feed) endings. This reduces Windows and Linux line-ending differences. |
+| [.gitattributes](../.gitattributes) | Git uses LF (line feed) endings for text and preserves ONNX files as binary data. |
 | [tests/reference.zig](../tests/reference.zig) | The correctness oracle, a slower independent calculation used to check the optimized math. |
-| [.github/workflows/zig.yml](../.github/workflows/zig.yml) | Continuous integration runs CPU tests, demos and smoke benchmarks on Windows and Linux. It compiles the CUDA modules on both hosts and the OpenBLAS comparison on Linux. GPU execution is tested separately. |
+| [.github/workflows/zig.yml](../.github/workflows/zig.yml) | Continuous integration runs CPU tests, installed C and Zig callers, demos and smoke benchmarks on Windows and Linux. It compiles the CUDA modules on both hosts and the OpenBLAS comparison on Linux. GPU execution is tested separately. |
 | [benchmarks/collect.py](../benchmarks/collect.py) | A Linux driver that builds executables, rotates process order, records memory and checks FP32 results against exact integer arithmetic. |
 | [benchmarks/ox_dense.ml](../benchmarks/ox_dense.ml) | An independent eight-lane OxCaml implementation of the 16×128×128 case for comparison. |
 | [benchmarks/clock.c](../benchmarks/clock.c) | Exposes the monotonic system clock to OxCaml and aborts if a required SIMD instruction fails to lower. |
@@ -165,6 +167,13 @@ The [CUDA guide](CUDA.md) covers every GPU source file, the 17-test CUDA suite, 
 | [src/blas_bench.zig](../src/blas_bench.zig) and [blas_collect.py](../benchmarks/blas_collect.py) | Compare the CPU layer with OpenBLAS on one Linux CPU, including bias and ReLU. |
 | [src/accuracy.zig](../src/accuracy.zig) and [accuracy.py](../benchmarks/accuracy.py) | Python trains two classifiers and writes a test fixture. Zig runs the weights on CUDA. Python checks the scores and predicted classes. |
 | [benchmarks/V04.md](../benchmarks/V04.md) | Reports measured improvements, regressions, accuracy limits and links to all v0.4 samples. |
+| [src/onnx/wire.zig](../src/onnx/wire.zig) | Reads protobuf fields inside bounded slices and rejects invalid lengths or tags. |
+| [src/onnx/proto.zig](../src/onnx/proto.zig) | Checks the model version, dimensions, data types and supported operator attributes. |
+| [src/onnx.zig](../src/onnx.zig) | Turns ONNX names into tensor IDs, checks memory budgets and copies weights into the plan’s expected order. |
+| [include/zig_ml.h](../include/zig_ml.h) and [src/c_api.zig](../src/c_api.zig) | Declare and implement the C functions. Each opaque handle owns its CPU or GPU resources. |
+| [C caller](../examples/infer.c) and [Zig caller](../examples/infer.zig) | Show which buffers to allocate, when to read the answer and when to release storage. |
+| [Demo](../tests/models/demo.onnx), [Gemm](../tests/models/gemm.onnx), [residual](../tests/models/residual.onnx), [dense residual](../tests/models/dense_residual.onnx) and [onnx_validate.py](../benchmarks/onnx_validate.py) | Store four models and reproduce their exports, ONNX Runtime comparisons and C interface measurements. |
+| [Deployment guide](DEPLOY.md) and [v0.5 report](../benchmarks/V05.md) | Detail file and interface limits, test results, timings and raw data. |
 | [ROADMAP.md](../ROADMAP.md) | Proposed milestones, benchmarks, tests and release decisions. |
 | [docs/COMPILER.pdf](COMPILER.pdf) | A printable one-page explanation of the demo and file map. |
 | [docs/WALKTHROUGH.md](WALKTHROUGH.md) | This guide connects the source to the calculations and defines the vocabulary. |
@@ -178,7 +187,7 @@ zig build test
 zig build bench -Doptimize=fast
 ```
 
-The first command installs the demo into `zig-out/bin`. The next runs it, the third checks the 20 CPU tests, and the last times an optimized executable. The build **target** selects the system and processor. The **optimization mode** controls how aggressively Zig optimizes the generated instructions. Run debug tests as well as optimized tests.
+The first command installs the demo into `zig-out/bin`. The next runs it, the third checks the 32 CPU-only tests, and the last times an optimized executable. The build **target** selects the system and processor. The **optimization mode** controls how aggressively Zig optimizes the generated instructions. Run debug tests as well as optimized tests.
 
 ## Reading Zig
 
@@ -230,6 +239,9 @@ These terms cover the graph implementation and proposed work. The CPU path is al
 | Latency, throughput, median, p95, p99 | Latency measures time to complete a request. Throughput counts work per second. The median divides ordered samples in half. The 95th and 99th percentiles show how slow the upper tail gets. |
 | Cold, warm, end-to-end, crossover | Cold includes initial setup. Warm reuses prepared resources. End-to-end covers the whole request through completed output. The crossover is where one implementation becomes faster than another. |
 | Seed, fixture, held-out case, regression | A seed reproduces random inputs. A fixture is a saved test example. A held-out case checks a choice on data excluded from tuning. A regression is a decline from earlier behavior or speed. |
+| Protobuf, field, varint | Protocol Buffers encode a message as numbered fields. A variable-length integer uses additional bytes for larger numbers. |
+| Initializer, transpose, broadcast | An initializer stores constant values. Transposition swaps rows and columns. Broadcasting reuses a value across positions, such as a bias for each row. |
+| ABI, shared library, handle | An application binary interface defines the calling and data conventions between compiled programs. A shared library exports functions. A handle refers to the private resources they manage. |
 | ONNX, operator version, runtime | Open Neural Network Exchange is a model format. An operator version fixes the meaning of an operation. A runtime executes a model. ONNX Runtime is a separate implementation for comparison. |
 | C interface, artifact, rollback | A C interface lets other languages call compiled Zig functions using shared calling rules. An artifact is a built or packaged output. Rollback restores a known working version. |
 | ROCm, Vulkan compute | AMD's GPU computing platform and a cross-vendor API that can run parallel computations. Both are possible later targets. |

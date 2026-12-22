@@ -1,8 +1,9 @@
 # zig-ml-compiler
 
-A Zig compiler for dense neural networks on CPUs and NVIDIA GPUs. The v0.4
-development build reuses weights across rows on the CPU. It adds optional
-CPU/GPU selection, cuBLASLt tuning, CUDA Graph replay and FP16 products.
+A Zig compiler for dense neural networks on CPUs and NVIDIA GPUs. The v0.5
+development build imports fixed-shape ONNX models and exposes a versioned
+C interface. The Zig API also supports measured device selection, cuBLASLt
+tuning, CUDA Graph replay and FP16 products.
 Branching graphs, residual connections and multiple outputs work on both devices.
 Compile a fixed model ahead of time or prepare a plan from runtime dimensions.
 Both paths use the same shape checks, fusion rules and memory planner.
@@ -13,6 +14,8 @@ Both paths use the same shape checks, fusion rules and memory planner.
 - [Code walkthrough and glossary](docs/WALKTHROUGH.md) explains the Zig syntax, memory layout, tests and benchmark.
 - [Production roadmap](ROADMAP.md) sets out the CPU and GPU performance targets, CUDA implementation plan and release criteria.
 - [CUDA guide](docs/CUDA.md) explains GPU setup, memory ownership, execution and profiling.
+- [Deployment guide](docs/DEPLOY.md) covers supported ONNX files, resource limits, C ABI v1 and Zig usage.
+- [v0.5 results and raw samples](benchmarks/V05.md) compare v0.4 and OxCaml and verify both backends against ONNX Runtime.
 - [v0.4 results and raw samples](benchmarks/V04.md) compare v0.3, Jane Street OxCaml, OpenBLAS, CPU/GPU selection, replay and FP16 accuracy.
 - [v0.3 measurements](benchmarks/V03.md) compare CPU and GPU latency, transfer costs, v0.2 and OxCaml.
 - [v0.2 measurements](benchmarks/V02.md) compare v0.1 and OxCaml on the same CPU, and measure the new residual paths.
@@ -40,6 +43,22 @@ with three features, then computes one prediction per row.
 5 operations -> 2 CPU kernels, 24 scratch bytes
 Predictions: [7.5, -2.5]
 ```
+
+## Load a model from disk
+
+The [included ONNX demo](tests/models/demo.onnx) stores the same weights
+as the Zig example. Build a shared library and run the Zig and C callers.
+
+```sh
+zig build deploy -Doptimize=fast
+./zig-out/bin/infer-zig tests/models/demo.onnx
+./zig-out/bin/infer tests/models/demo.onnx
+```
+
+For CUDA, rebuild with `-Dcuda=true` and pass `--cuda` to the C caller.
+Windows executable names end in `.exe`. The importer accepts a
+[fixed FP32 subset](docs/DEPLOY.md#supported-files) of ONNX IR 9, opset 13.
+Running the examples needs no Python or ONNX Runtime installation.
 
 ## Define a model
 
@@ -180,5 +199,5 @@ the new residual graph.
 
 Both backends accept one two-dimensional, row-major `f32` input.
 Matrix multiplication uses parameter weights. Add requires equal shapes.
-Importing models from files is the next [milestone](ROADMAP.md).
-Training is outside the current inference API.
+Training and dynamic input shapes are outside the current inference API.
+The [roadmap](ROADMAP.md) describes the remaining work for a qualified release.

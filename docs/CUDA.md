@@ -1,6 +1,6 @@
 # Running Zig ML graphs on NVIDIA GPUs
 
-[Quick start](../README.md#run-the-same-model-on-nvidia-cuda) · [Code walkthrough](WALKTHROUGH.md) · [Measured results](../benchmarks/V04.md)
+[Quick start](../README.md#run-the-same-model-on-nvidia-cuda) · [Code walkthrough](WALKTHROUGH.md) · [Measured results](../benchmarks/V05.md)
 
 Use the CPU for the default build. Pass `-Dcuda=true` to expose `ml.cuda` and the GPU commands. Both backends take a verified schedule from `ml.compile`, `ml.compileGraph` or `ml.GraphPlan(capacity).init`. The CUDA preparation step picks algorithms, uploads the parameters and makes a GPU model. Fixed models can also opt into [measured selection](#choosing-a-device).
 
@@ -11,7 +11,7 @@ Use Zig 0.17.1 and 64-bit Windows or Linux. The GPU path needs an NVIDIA device 
 | System | Where the loader looks |
 | --- | --- |
 | Windows | `nvcuda.dll` in System32 and `cudart64_13.dll` and `cublasLt64_13.dll` under `CUDA_PATH\bin\x64` or `CUDA_PATH\bin`. Point `CUDA_PATH` to the toolkit root. |
-| Linux | `libcuda.so.1`, `libcudart.so.13` and `libcublasLt.so.13` through the dynamic loader. Set `LD_LIBRARY_PATH` for nonstandard locations. Only the CUDA-enabled build links libc for loading libraries. |
+| Linux | `libcuda.so.1`, `libcudart.so.13` and `libcublasLt.so.13` through the dynamic loader. Set `LD_LIBRARY_PATH` for nonstandard locations. The CUDA loader uses libc. The C ABI and example caller also link libc in CPU-only installs. |
 
 ```sh
 zig build test
@@ -22,12 +22,16 @@ zig build cuda-run -Dcuda=true
 zig build cuda-bench -Dcuda=true -Doptimize=fast
 ```
 
-The CPU suite has 20 tests. `cuda-check` compiles the GPU programs and tests without running them, so ordinary CI hosts need no toolkit or GPU. The two `test -Dcuda=true` commands also run the 17-test CUDA suite. Use `cuda-test` for just those tests. To run NVIDIA's device memory checker, make `compute-sanitizer` available on your path, then run the following commands. On Windows the installed executable ends in `.exe`.
+The CPU-only build runs 32 tests, including ONNX and C interface checks. `cuda-check` compiles the GPU programs and tests without running them, so ordinary CI hosts need no toolkit or GPU. Each `test -Dcuda=true` command runs 49 tests. The importer and C interface also execute GPU checks in this configuration. The dedicated CUDA suite accounts for 17 of the tests. Use `cuda-test` for just those tests. To run NVIDIA's device memory checker, make `compute-sanitizer` available on your path, then run the following commands. On Windows the installed executable ends in `.exe`.
 
 ```sh
 zig build cuda-test-bin -Dcuda=true
 compute-sanitizer --tool memcheck --leak-check full --error-exitcode 77 ./zig-out/bin/cuda-tests
 ```
+
+## Loading ONNX models
+
+See the [deployment guide](DEPLOY.md) for the C and Zig examples. In Zig, pass `model.plan` and `model.params` from `ml.onnx.load` to `ml.cuda.prepare`. C ABI v1 supports explicit FP32 host requests. For resident buffers or graph replay use the Zig API.
 
 ## What the GPU runs
 
@@ -36,6 +40,8 @@ A model with `M` inputs of width `K` and `N` output features stores its numbers 
 [cuBLASLt](https://docs.nvidia.com/cuda/cublas/index.html#cublasltmatmul) is NVIDIA's configurable matrix multiplication library. An **epilogue** applies bias, ReLU or both as the product is written. By default the compiler requests full FP32 computation with `CUBLAS_COMPUTE_32F_PEDANTIC`. It describes the alignment of each subrange, asks the library for up to eight algorithm candidates and keeps the first successful choice within the workspace limit. A heuristic is the library’s estimate of which algorithm will work well. To measure the alternatives during preparation, enable [tuning](#tuning-and-precision).
 
 When the library cannot prepare the fused operation, Zig requests a plain product and launches the [pointwise kernel](../src/cuda/pointwise.ptx) on the same stream. This small PTX program also handles standalone bias, ReLU and residual addition. PTX is NVIDIA's virtual instruction set. The driver translates it on demand. Each thread handles one element, with a bounds check for the last block. A period of zero skips addition, a column count repeats the bias, and a full tensor length adds another tensor. Use `.{ .fuse = false }` in `cuda.prepare` to force separate processing of a product's epilogue. A missing plain algorithm or execution failure returns an error.
+
+ONNX Gemm can scale the product by `alpha`. If `alpha` differs from one, the GPU computes an unscaled matrix product, then the pointwise kernel multiplies the completed sum by `alpha` before adding bias and applying ReLU. This order preserves cancellation in the [regression test](../tests/onnx.zig). The importer applies `beta` to the constant bias once. Ordinary unit-scale products retain the fused path.
 
 ## Ownership and timing
 
