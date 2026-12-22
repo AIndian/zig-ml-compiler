@@ -26,10 +26,50 @@ pub fn build(b: *std.Build) void {
         tests.dependOn(&b.addRunArtifact(suite).step);
     }
 
+    const imports: []const std.Build.Module.Import = &.{.{ .name = "ml", .module = ml }};
+    const onnx_tests = b.createModule(.{
+        .root_source_file = b.path("tests/onnx.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = imports,
+    });
+    tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = onnx_tests })).step);
+
+    const abi = b.createModule(.{
+        .root_source_file = b.path("src/c_api.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = imports,
+    });
+    abi.addAnonymousImport("demo", .{ .root_source_file = b.path("tests/models/demo.onnx") });
+    const abi_test = b.addRunArtifact(b.addTest(.{ .root_module = abi }));
+    tests.dependOn(&abi_test.step);
+    b.step("abi-test", "Test the versioned C interface").dependOn(&abi_test.step);
+    const library = b.addLibrary(.{ .name = "zig_ml", .linkage = .dynamic, .root_module = abi });
+    const install = b.step("deploy", "Install the shared library, header and inference examples");
+    install.dependOn(&b.addInstallArtifact(library, .{}).step);
+    install.dependOn(&b.addInstallHeaderFile(b.path("include/zig_ml.h"), "zig_ml.h").step);
+    const caller = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    caller.addIncludePath(b.path("include"));
+    caller.addCSourceFile(.{ .file = b.path("examples/infer.c"), .flags = &.{"-std=c11"} });
+    caller.linkLibrary(library);
+    if (target.result.os.tag == .linux) caller.addRPathSpecial("$ORIGIN/../lib");
+    const c_example = b.addExecutable(.{ .name = "infer", .root_module = caller });
+    install.dependOn(&b.addInstallArtifact(c_example, .{}).step);
+    const zig_example = b.addExecutable(.{ .name = "infer-zig", .root_module = b.createModule(.{
+        .root_source_file = b.path("examples/infer.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = imports,
+    }) });
+    install.dependOn(&b.addInstallArtifact(zig_example, .{}).step);
+
     // CI compiles the optional code without a toolkit. Only cuda-test and
     // the CUDA executables require a driver and a real GPU at run time.
     const check = if (cuda) b.step("cuda-check", "Compile CUDA tests, demo and benchmarks without running them") else null;
     if (check) |compile_only| {
+        compile_only.dependOn(&library.step);
         const suite = b.addTest(.{ .name = "cuda-tests", .root_module = b.createModule(.{
             .root_source_file = b.path("tests/cuda.zig"),
             .target = target,

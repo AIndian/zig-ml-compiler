@@ -87,7 +87,7 @@ pub fn prepare(api: *const Api, plan: anytype, params: []const f32, options: Opt
             model.products[i] = g;
             model.workspace_bytes = @max(model.workspace_bytes, g.workspace);
             if (g.fused) model.fused_count += 1;
-            if (g.fused or (step.bias == null and !step.relu)) continue;
+            if (g.fused or (step.alpha == 1 and step.bias == null and !step.relu)) continue;
         }
         if (model.module == null) {
             try d.driver(api.cuModuleLoadData(&model.module, @embedFile("cuda/pointwise.ptx")));

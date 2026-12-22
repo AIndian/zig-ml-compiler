@@ -22,7 +22,7 @@ pub const Shape = struct {
 };
 
 pub const Node = union(enum) {
-    matmul: struct { src: Id, weights: Shape },
+    matmul: struct { src: Id, weights: Shape, alpha: f32 = 1 },
     bias: struct { src: Id, width: usize },
     relu: Id,
     add: struct { lhs: Id, rhs: Id },

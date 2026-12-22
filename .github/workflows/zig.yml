@@ -17,7 +17,7 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.1
-      - run: zig fmt --check build.zig build.zig.zon src tests
+      - run: zig fmt --check build.zig build.zig.zon src tests examples
       - run: zig build test --summary all
       - run: zig build test -Doptimize=fast --summary all
       - name: Verify both predictions
@@ -25,6 +25,14 @@ jobs:
         run: |
           set -eo pipefail
           zig build run | grep -Fx 'Predictions: [7.5, -2.5]'
+      - name: Test the installed C and Zig callers
+        shell: bash
+        run: |
+          set -eo pipefail
+          zig build deploy -p install-cpu
+          ./install-cpu/bin/infer tests/models/demo.onnx | tr -d '\r' | grep -Fx 'Predictions: [7.5, -2.5]'
+          ./install-cpu/bin/infer-zig tests/models/demo.onnx | grep -F '7.5, -2.5'
+          if ./install-cpu/bin/infer tests/models/demo.onnx --cuda; then exit 1; fi
       - run: zig build bench -Doptimize=fast
       - run: zig build plan
       - name: Check all residual benchmark variants

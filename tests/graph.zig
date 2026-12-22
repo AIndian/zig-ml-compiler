@@ -32,6 +32,7 @@ fn interpret(comptime g: ml.Graph, x: []const f32, params: []const f32, out: []f
                         for (0..n) |c| dst[r * n + c] += a * rest[p * n + c];
                     }
                 }
+                for (dst[0..lengths[id]]) |*v| v.* *= mm.alpha;
                 rest = rest[k * n ..];
             },
             .bias => |b| {

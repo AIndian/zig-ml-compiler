@@ -16,6 +16,7 @@ pub const Step = struct {
     rhs: ?ir.Id,
     result: ir.Id,
     weights: ?usize = null,
+    alpha: f32 = 1,
     bias: ?usize = null,
     relu: bool = false,
     last_use: usize,
@@ -46,6 +47,7 @@ pub fn select(node: ir.Node, id: ir.Id, offset: usize, index: usize) Step {
         .rhs = node.second(),
         .result = id,
         .weights = if (node == .matmul) offset else null,
+        .alpha = if (node == .matmul) node.matmul.alpha else 1,
         .bias = if (node == .bias) offset else null,
         .last_use = index,
     };
@@ -80,7 +82,7 @@ const Buffers = struct {
                 const k = p.tensors[step.lhs].shape.cols;
                 const w = b.params[step.weights.?..][0 .. k * n];
                 const bias = if (step.bias) |off| b.params[off..][0..n] else null;
-                cpu.multiply(shape.rows, k, n, x, w, bias, step.relu, dst);
+                cpu.multiply(shape.rows, k, n, x, w, step.alpha, bias, step.relu, dst);
             },
             .bias => {
                 const bias = b.params[step.bias.?..][0..n];
@@ -141,6 +143,7 @@ pub fn dump(plan: anytype, w: *std.Io.Writer) !void {
         try w.print("{d}: t{d} = {s}(t{d}", .{ i, t.id, @tagName(s.kind), s.lhs });
         if (s.rhs) |id| try w.print(", t{d}", .{id});
         if (s.weights) |off| try w.print(", weights@{d}", .{off});
+        if (s.alpha != 1) try w.print(", alpha={d}", .{s.alpha});
         if (s.bias) |off| try w.print(", bias@{d}", .{off});
         if (s.relu) try w.writeAll(", relu");
         try w.print(") {d}x{d} -> {s}@{d} live_through={d}", .{ t.shape.rows, t.shape.cols, @tagName(dst.place), dst.offset, s.last_use });

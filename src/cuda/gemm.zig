@@ -55,7 +55,9 @@ pub const Gemm = struct {
         }
         const tune_weights = if (options.tune) ctx.offset(weights, step.weights.?) else null;
         const bias = if (step.bias) |off| ctx.offset(weights, off) else null;
-        if (options.fuse and (bias != null or step.relu)) {
+        // For non-unit scales apply alpha to the finished dot on the device.
+        // A library algorithm may otherwise apply it before accumulation.
+        if (step.alpha == 1 and options.fuse and (bias != null or step.relu)) {
             if (g.select(api, lt, pref, d, limit, tune_weights, bias, step.relu)) |_| {
                 g.fused = true;
                 return g;

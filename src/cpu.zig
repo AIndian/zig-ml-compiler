@@ -18,7 +18,7 @@ pub fn matmul(
     bias: if (with_bias) *const [n]f32 else void,
     out: *[m * n]f32,
 ) void {
-    multiply(m, k, n, a, b, if (with_bias) bias else null, with_relu, out);
+    multiply(m, k, n, a, b, 1, if (with_bias) bias else null, with_relu, out);
 }
 
 /// Shared SIMD implementation. Static callers specialize dimensions and
@@ -29,6 +29,7 @@ pub inline fn multiply(
     n: usize,
     a: []const f32,
     b: []const f32,
+    alpha: f32,
     bias: ?[]const f32,
     with_relu: bool,
     out: []f32,
@@ -58,6 +59,7 @@ pub inline fn multiply(
                 inline for (0..2) |v| {
                     const col = panel + v * lanes;
                     var sum = sums[r][v];
+                    if (alpha != 1) sum *= @as(Vec, @splat(alpha));
                     if (bias) |z| sum += @as(Vec, z[col..][0..lanes].*);
                     if (with_relu) sum = @max(sum, @as(Vec, @splat(0)));
                     out[(first + r) * n + col ..][0..lanes].* = sum;
@@ -81,6 +83,7 @@ pub inline fn multiply(
                 const weights: Vec = b[p * n + col ..][0..lanes].*;
                 sum += @as(Vec, @splat(x)) * weights;
             }
+            if (alpha != 1) sum *= @as(Vec, @splat(alpha));
             if (bias) |v| sum += @as(Vec, v[col..][0..lanes].*);
             if (with_relu) sum = @max(sum, @as(Vec, @splat(0)));
             dst[col..][0..lanes].* = sum;
@@ -88,6 +91,7 @@ pub inline fn multiply(
         while (col < n) : (col += 1) {
             var sum: f32 = 0;
             for (lhs, 0..) |x, p| sum += x * b[p * n + col];
+            if (alpha != 1) sum *= alpha;
             if (bias) |v| sum += v[col];
             if (with_relu) sum = @max(sum, 0);
             dst[col] = sum;
@@ -154,10 +158,11 @@ test "multiple row tiles, column panels and both tails agree with scalar product
     for ([_]bool{ false, true }) |with_bias| {
         for ([_]bool{ false, true }) |with_relu| {
             @memset(&actual, std.math.nan(f32));
-            multiply(m, k, n, &a, &b, if (with_bias) &bias else null, with_relu, &actual);
+            multiply(m, k, n, &a, &b, -0.5, if (with_bias) &bias else null, with_relu, &actual);
             for (actual, 0..) |value, i| {
                 var expected: f32 = 0;
                 for (0..k) |p| expected += a[(i / n) * k + p] * b[p * n + i % n];
+                expected *= -0.5;
                 if (with_bias) expected += bias[i % n];
                 if (with_relu) expected = @max(expected, 0);
                 try std.testing.expectEqual(expected, value);

@@ -251,19 +251,19 @@ pub fn Request(comptime Model: type) type {
                         try d.driver(self.api.cuLaunchKernel(model.cast_fn, (count - 1) / 256 + 1, 1, 1, 256, 1, 1, 0, self.stream, &args, null));
                     }
                     try g.launch(self.api, d, model.lt, self.stream, self.workspace, ctx.offset(model.weights, step.weights.?), self.cast_buffer orelse src, dst);
-                    if (g.fused or (step.bias == null and !step.relu)) continue;
+                    if (g.fused or (step.alpha == 1 and step.bias == null and !step.relu)) continue;
                 }
                 const count = p.slots[step.result].len;
                 const other = if (step.rhs) |rhs| self.tensor(rhs, x, y) else if (step.bias) |bias| ctx.offset(model.weights, bias) else null;
                 const period = if (step.rhs != null) count else if (step.bias != null) d.n else 0;
-                try self.pointwise(if (step.kind == .matmul) dst else src, other, dst, @intCast(count), @intCast(period), step.relu or step.kind == .relu);
+                try self.pointwise(if (step.kind == .matmul) dst else src, other, dst, @intCast(count), @intCast(period), step.relu or step.kind == .relu, step.alpha);
             };
             if (p.tensors[0].output_offset) |off| try self.copy(ctx.offset(y, off), x, p.input_len, abi.cudaMemcpyDeviceToDevice);
         }
 
-        fn pointwise(self: *Self, src: Handle, other: Handle, dst: Handle, count: u32, period: u32, relu: bool) !void {
-            var values = .{ src, other, dst, count, period, @as(u32, @intFromBool(relu)) };
-            const args = [_]Handle{ @ptrCast(&values[0]), @ptrCast(&values[1]), @ptrCast(&values[2]), &values[3], &values[4], &values[5] };
+        fn pointwise(self: *Self, src: Handle, other: Handle, dst: Handle, count: u32, period: u32, relu: bool, alpha: f32) !void {
+            var values = .{ src, other, dst, count, period, @as(u32, @intFromBool(relu)), alpha };
+            const args = [_]Handle{ @ptrCast(&values[0]), @ptrCast(&values[1]), @ptrCast(&values[2]), &values[3], &values[4], &values[5], &values[6] };
             const blocks = (count - 1) / 256 + 1;
             try self.diagnostic.driver(self.api.cuLaunchKernel(self.model.pointwise, blocks, 1, 1, 256, 1, 1, 0, self.stream, &args, null));
         }
