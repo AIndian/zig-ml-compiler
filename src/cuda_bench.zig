@@ -28,6 +28,8 @@ const Result = struct {
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const round = if (args.len == 1) 0 else try std.fmt.parseInt(usize, args[1], 10);
+    const queue_only = args.len == 3 and std.mem.eql(u8, args[2], "--queue-only");
+    if (args.len > 2 and !queue_only) return error.InvalidBenchmarkMode;
     var buf: [8192]u8 = undefined;
     var out: std.Io.File.Writer = .init(.stdout(), init.io, &buf);
     const start = clock.now(init.io);
@@ -37,7 +39,7 @@ pub fn main(init: std.process.Init) !void {
     for (0..shapes.len) |i| {
         const index = (round % shapes.len + i) % shapes.len;
         inline for (shapes, 0..) |shape, j| {
-            if (j == index) try measure(shape, round % modes.len + j, &api, open_ns, init.io, &out.interface);
+            if (j == index) try measure(shape, round % modes.len + j, queue_only, &api, open_ns, init.io, &out.interface);
         }
     }
     try out.interface.flush();
@@ -47,7 +49,7 @@ fn elapsed(io: std.Io, start: std.Io.Timestamp) u64 {
     return @intCast(start.durationTo(clock.now(io)).toNanoseconds());
 }
 
-fn measure(comptime shape: [3]usize, shift: usize, api: *cuda.Api, open_ns: u64, io: std.Io, w: *std.Io.Writer) !void {
+fn measure(comptime shape: [3]usize, shift: usize, queue_only: bool, api: *cuda.Api, open_ns: u64, io: std.Io, w: *std.Io.Writer) !void {
     const m, const k, const n = shape;
     const Model = ml.compile(.{ .rows = m, .cols = k }, &.{
         .{ .matmul = .{ .rows = k, .cols = n } },
@@ -94,15 +96,17 @@ fn measure(comptime shape: [3]usize, shift: usize, api: *cuda.Api, open_ns: u64,
     var wall: [modes.len][iterations]u64 = undefined;
     var events: [modes.len][iterations]u64 = undefined;
     var results: [modes.len]Result = undefined;
-    for (&results, 0..) |*result, i| {
-        const mode = modes[(shift + i) % modes.len];
+    const measured = results[0..if (queue_only) @as(usize, 1) else modes.len];
+    for (measured, 0..) |*result, i| {
+        const mode = if (queue_only) Mode.queued else modes[(shift + i) % modes.len];
         @memset(output, std.math.nan(f32));
         const resident = mode == .resident or mode == .queued;
         if (resident) try req.upload(input);
         const group: usize = if (mode == .queued) group_size else 1;
-        const count = iterations / group;
-        // Warm up with 20 calls, then measure 1,000 calls. The wall interval
-        // includes event submission and completion, but excludes elapsedNs().
+        // After 20 warmup calls the normal suite measures 1,000 calls.
+        // For queue tails collect 1,000 groups instead of just 20.
+        const count = if (queue_only) iterations else iterations / group;
+        // Include submission and completion in wall time, excluding elapsedNs().
         for (0..warmups + count) |sample| {
             if (sample == warmups) try @import("bench_reference.zig").poison(&req, output);
             const before = clock.now(io);
@@ -160,7 +164,7 @@ fn measure(comptime shape: [3]usize, shift: usize, api: *cuda.Api, open_ns: u64,
         .request_ns = request_ns,
         .first_cpu_ns = first_cpu_ns,
         .first_host_ns = first_host_ns,
-        .results = &results,
+        .results = measured,
     }, .{}, w);
     try w.writeByte('\n');
 }

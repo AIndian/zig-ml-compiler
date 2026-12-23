@@ -67,12 +67,12 @@ def rotate(items, offset):
     return items[i:] + items[:i]
 
 
-def validate(rows, rep):
+def validate(rows, rep, *, queue_only=False):
     if [tuple(row["shape"]) for row in rows] != rotate(SHAPES, rep):
         raise ValueError("Missing or out-of-order shapes")
     for row in rows:
         shape = tuple(row["shape"])
-        modes = rotate(MODES, rep + SHAPES.index(shape))
+        modes = ["queued"] if queue_only else rotate(MODES, rep + SHAPES.index(shape))
         if [r["mode"] for r in row["results"]] != modes:
             raise ValueError("Missing or out-of-order measurements")
         if (row["threads"], row["warmups"], row["optimize"], row["precision"],
@@ -88,7 +88,8 @@ def validate(rows, rep):
             mode = result["mode"]
             group = 50 if mode == "queued" else 1
             wall, events = result["samples_ns"], result["events_ns"]
-            if (result["calls_per_sample"] != group or len(wall)*group != 1000 or min(wall) <= 0
+            expected = 1000 if queue_only else 1000 // group
+            if (result["calls_per_sample"] != group or len(wall) != expected or min(wall) <= 0
                     or len(events) != (0 if mode == "cpu" else len(wall)) or min(events, default=0) < 0):
                 raise ValueError(f"Invalid {mode} samples for {shape}")
             if (result["verified_elements"] != shape[0]*shape[2]
@@ -96,12 +97,12 @@ def validate(rows, rep):
                 raise ValueError(f"Invalid {mode} output for {shape}")
 
 
-def summarize(runs):
+def summarize(runs, *, queue_only=False):
     print("Times in us per call. Queued observations are averages over 50 calls.")
     for shape in SHAPES:
         rows = [row for run in runs for row in run["rows"] if tuple(row["shape"]) == shape]
         print(shape, "device bytes", max(r["weights_bytes"] + r["request_bytes"] for r in rows))
-        for mode in MODES:
+        for mode in (["queued"] if queue_only else MODES):
             cases = [r for row in rows for r in row["results"] if r["mode"] == mode]
             for field in ("samples_ns", "events_ns"):
                 values = sorted(t / r["calls_per_sample"] for r in cases for t in r[field])
