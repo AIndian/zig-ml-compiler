@@ -1,0 +1,79 @@
+# Qualifying a Zig ML build
+
+A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [v1.0 development report](../benchmarks/V10.md) records the results so far. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
+
+## Tested configurations
+
+Both environments used Zig 0.17.1, an AMD Ryzen 7 9800X3D and the **same** GeForce RTX 5090 (SM 12.0, 32,607 MiB, Windows driver 621.47). These tests cover x86-64 only.
+
+| Host | CUDA driver / runtime API | cuBLASLt | Test scope |
+| --- | --- | --- | --- |
+| Windows 11 build 26300 | 13050 / 13050 | 130800 | CPU and CUDA tests, FP32 stress worker, recovery, packaged callers and timings |
+| Ubuntu 24.04 under WSL2, glibc 2.39, kernel 6.18.58.1 | 13050 / 13040 | 130800 | CPU and CUDA tests, FP32 smoke and recovery, deployment, single-thread CPU comparisons |
+
+Windows used the installed CUDA 13.4 toolkit's Compute Sanitizer. The API numbers above are values reported by the loaded libraries. The stress workload uses FP32 throughout. The existing [CUDA tests](CUDA.md) also exercise optional FP16 products. Other GPU families, native Linux GPU hosts and reduced-precision endurance are outside this evidence.
+
+## Run a qualification check
+
+Start in a clean checkout of the candidate revision. Use a fresh build, Python 3.13 on Windows or Python 3.12+ on Linux, and the [CUDA prerequisites](CUDA.md). Record the compiler version and target CPU. For a CPU-only install, omit the GPU steps and follow the [deployment checks](DEPLOY.md#check-the-installation).
+
+```sh
+zig fmt --check build.zig build.zig.zon src tests examples
+zig build test --summary all
+zig build test -Doptimize=fast --summary all
+zig build test -Dcuda=true --summary all
+zig build test -Dcuda=true -Doptimize=fast --summary all
+python -B -m unittest discover -s scripts
+zig build stress-bin recovery-bin -Dcuda=true -Doptimize=fast
+python -B scripts/recovery.py recovery.json
+python -B scripts/recovery.py recovery.json --summarize
+python -B scripts/soak.py smoke.jsonl --seconds 60 --interval 10
+python -B scripts/soak.py smoke.jsonl --verify
+```
+
+Use `py -3.13` or `python3` in place of `python` as appropriate. On Windows, also run `compute-sanitizer --tool memcheck --leak-check full --error-exitcode 77 ./zig-out/bin/stress.exe 3 1`. The arguments select three seconds of workload and one second between progress records. Run timed comparisons separately with the machine idle.
+
+For the full test reserve a continuous day on AC power. Give the file a new name for each attempt. Use `--worker PATH` if the binary is stored separately. Build from the recorded revision and retain the executable's SHA-256 with the log. A hash identifies a file but cannot prove how it was built.
+
+```sh
+python -B scripts/soak.py day.jsonl --require-day
+python -B scripts/soak.py day.jsonl --verify --require-day
+```
+
+The supervisor refuses to overwrite a previous run. It records one JSON object per line and flushes each to disk. A pass requires a successful worker exit and 86,400 measured seconds after warmup. An interrupted file cannot be resumed or combined with other attempts. Review the final event, process exit and verifier result together.
+
+## What runs for a day
+
+The [Zig worker](../src/stress.zig) prepares five constant models and warms each with 20 groups of requests. Dimensions below give rows, reduction width and output columns. Each layer computes `ReLU(XW + b)`. Residual models then add the input back.
+
+| Dimensions | Purpose |
+| --- | --- |
+| 3 × 5 × 7 | Tiny rectangular product |
+| 17 × 127 × 131 | Odd vector tails and a different output width |
+| 16 × 128 × 128 | Small residual block |
+| 256 × 128 × 128 | Larger residual block |
+| 64 × 512 × 512 | Wider product and larger weights |
+
+Each group submits two requests to different CUDA streams with separate page-locked output buffers. A single host thread runs a third prediction on the CPU, then waits for both CUDA streams, alternating the wait order. The three requests use different inputs from a rotation of four. This tests multiple outstanding requests. It does not require simultaneous kernel execution or exercise concurrent host threads.
+
+Before each group, the worker fills output buffers with NaNs to catch partial writes. A separate integer calculation builds expected answers once. Inputs use multiples of 1/16, weights and biases use multiples of 1/64, and the dot products fit exactly in binary32. The worker checks **every element** on CPU and GPU. One mismatch fails the run. This workload complements the randomized, cancellation and ONNX validation tests.
+
+## Reading the log
+
+- `start` records the checkout, binary digest, operating system and thresholds. `ready` records the model set, GPU libraries, explicit backend selection, precision, warmed allocations and peak resident memory. No requests may switch backends in this test.
+- `progress` records cumulative counts per shape. Each group adds one CPU call, two GPU calls and `3 × M × N` checked values. Time counters measure CPU inference, CUDA event spans and wall time until all three predictions complete. The stop events are recorded during the waits, so event spans include possible idle time during CPU work and the other stream's wait. Use the separate benchmark for isolated latency.
+- The worker allows 128 MiB of tracked host storage and 128 MiB of explicit device allocations. Host storage includes requested heap payload and pinned buffers. Library internals, the stack and the CUDA context are outside that accounting. After warmup it rejects new pinned or device allocations and changes in live heap bytes at checkpoints.
+- The [supervisor](../scripts/soak.py) checks the process high-water mark, the largest physical memory footprint reported by the OS. It uses peak working set on Windows and `VmHWM` on Linux. The ceiling is 1 GiB, with at most 64 MiB growth above the warmed peak. Neither metric measures total GPU memory usage.
+- A five-shape cycle taking over 30 seconds fails. The supervisor allows the interval plus 90 seconds for a worker message. The daily log needs 1,440 one-minute checkpoints, increasing counts and the same executable digest at exit. `complete` requires zero outstanding tracked bytes and zero fallbacks. A failed worker or watchdog termination blocks qualification.
+
+## Recovery and rollback
+
+The [recovery worker](../src/recovery.zig) verifies a real CUDA prediction. On a second request its local CUDA function table waits for genuine completion and injects context-loss status 709 only after a successful wait. It checks that the failed request cannot expose its output or be reused, reports a structured diagnostic and exits with code 75. No GPU reset occurs. An actual CUDA error during this drill is a failure.
+
+The [recovery supervisor](../scripts/recovery.py) checks that exact failure and starts a new process with CUDA disabled. It verifies the CPU result, then launches another fresh process to confirm CUDA execution. A real service should isolate the failed worker, disable the suspect backend, validate the replacement, and follow the [rollback procedure](PACKAGING.md#disable-cuda-and-roll-back) if the new version fails. The drill does not establish recovery from a real driver reset.
+
+## Compatibility and automation
+
+C ABI 1 retains the v0.5 function signatures, status codes and ownership rules in [the public header](../include/zig_ml.h). Breaking changes require a new ABI version. Recreate handles when upgrading or rolling back. The [ONNX subset](DEPLOY.md#supported-files) stays fixed. Zig source callers should pin the tested commit and toolchain. Package format 1 uses the [verification and signing procedure](PACKAGING.md).
+
+[Hosted checks](../.github/workflows/zig.yml) run on pushes and pull requests. They cover CPU execution, CUDA compilation and Python tests. The [nightly CUDA workflow](../.github/workflows/gpu.yml) is opt-in. It requires a trusted self-hosted Windows x64 runner labeled `zigml-cuda` with Zig, Python, CUDA and Compute Sanitizer on PATH. Restrict it to trusted code, review access to the default branch and enable the repository variable `ENABLE_GPU_CI=true` only after provisioning. Scheduled and manual runs target main and execute a one-minute smoke test and the recovery drill. Run the separate full-day test for each release candidate.

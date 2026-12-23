@@ -2,7 +2,7 @@
 
 [One-page PDF](COMPILER.pdf) · [Roadmap](../ROADMAP.md) · [Zig notation](#reading-zig) · [Roadmap glossary](#roadmap-glossary)
 
-Start with [the example](../src/main.zig). It takes two rows of numbers and predicts **7.5** for the first and **−2.5** for the second. This guide traces every operation, then explains how the compiler avoids storing unnecessary results. Source ranges refer to [the v0.5 development build](https://github.com/AIndian/zig-ml-compiler/tree/73a3270).
+Start with [the example](../src/main.zig). It takes two rows of numbers and predicts **7.5** for the first and **−2.5** for the second. This guide traces every operation, then explains how the compiler avoids storing unnecessary results. Source ranges refer to [the v1.0 development build](https://github.com/AIndian/zig-ml-compiler/tree/cb2020a).
 
 ## What gets compiled?
 
@@ -147,7 +147,7 @@ The [CUDA guide](CUDA.md) covers every GPU source file, the 17-test CUDA suite, 
 | File | Why it exists |
 | --- | --- |
 | [build.zig](../build.zig) | Defines `ml`, six test roots and an optional CUDA suite. It wires the demos, plan inspector, deployment artifacts and benchmarks. Steps ending in `-bin` install executables for repeated runs. |
-| [build.zig.zon](../build.zig.zon) | Package metadata in Zig Object Notation. It sets the name, version `0.5.0-dev`, minimum Zig version, stable package identity (fingerprint) and included paths. The package list controls Zig distribution, independently of what Git tracks. |
+| [build.zig.zon](../build.zig.zon) | Package metadata in Zig Object Notation. It sets the name, version `1.0.0-dev`, minimum Zig version, stable package identity (fingerprint) and included paths. The package list controls Zig distribution, independently of what Git tracks. |
 | [.zigversion](../.zigversion) | Records `0.17.1` for developers and version managers. It does not install Zig. |
 | [.gitignore](../.gitignore) | Keeps the two possible local compiler cache directories, `zig-out/` build products and the local `.tools/` installation out of Git. A cache stores reusable results to speed up later builds. |
 | [.gitattributes](../.gitattributes) | Git uses LF (line feed) endings for text and preserves ONNX files as binary data. |
@@ -188,6 +188,21 @@ zig build bench -Doptimize=fast
 ```
 
 The first command installs the demo into `zig-out/bin`. The next runs it, the third checks the 32 CPU-only tests, and the last times an optimized executable. The build **target** selects the system and processor. The **optimization mode** controls how aggressively Zig optimizes the generated instructions. Run debug tests as well as optimized tests.
+
+## 7. Check the build before deployment
+
+The [extended queue benchmark](../benchmarks/compare_cuda.py) runs 1,000 groups of 50 calls to estimate the slower end of the GPU latency distribution. It gives both revisions the same [Zig benchmark driver](../src/cuda_bench.zig) and retains each revision's implementation. [test_queue.py](../scripts/test_queue.py) checks that the default shorter sample and incorrect result counts cannot pass as a long run.
+
+| File | Why it matters |
+| --- | --- |
+| [src/stress.zig](../src/stress.zig) | `Fixture` builds known inputs and exact integer answers. `Case` owns a plan and two CUDA requests. `Run` cycles through five shapes, validates every result and emits progress. `Memory` wraps CUDA allocation calls to catch leaks. |
+| [scripts/soak.py](../scripts/soak.py) | Launches the worker, bounds memory growth and records progress. Its verifier rejects incomplete runs. [test_soak.py](../scripts/test_soak.py) checks that corrupt evidence fails. |
+| [src/recovery.zig](../src/recovery.zig) | Simulates CUDA context loss locally. It checks that a failed request cannot return output or accept another input. |
+| [scripts/recovery.py](../scripts/recovery.py) | Starts fresh CPU and CUDA processes and checks their results, exit codes and diagnostics. |
+| [scripts/package.py](../scripts/package.py) | Checks the installed library and builds a ZIP with a manifest. [test_package.py](../scripts/test_package.py) checks archive consistency, tamper detection and signing requirements. |
+| [.github/workflows/gpu.yml](../.github/workflows/gpu.yml) | Defines a nightly smoke test and recovery drill for a trusted, opt-in Windows GPU runner. |
+| [Qualification guide](QUALIFICATION.md) and [v1.0 development report](../benchmarks/V10.md) | Explain the test procedure, measured results and remaining release requirements. |
+| [Packaging guide](PACKAGING.md) and [notices](NOTICES.md) | Cover verification, rollback and the dependencies included in each archive. |
 
 ## Reading Zig
 
@@ -244,5 +259,9 @@ These terms cover the graph implementation and proposed work. The CPU path is al
 | ABI, shared library, handle | An application binary interface defines the calling and data conventions between compiled programs. A shared library exports functions. A handle refers to the private resources they manage. |
 | ONNX, operator version, runtime | Open Neural Network Exchange is a model format. An operator version fixes the meaning of an operation. A runtime executes a model. ONNX Runtime is a separate implementation for comparison. |
 | C interface, artifact, rollback | A C interface lets other languages call compiled Zig functions using shared calling rules. An artifact is a built or packaged output. Rollback restores a known working version. |
+| Soak test, checkpoint, watchdog | A soak test repeats work for an extended period. A checkpoint records progress. A watchdog stops a worker that fails to respond in time. |
+| Pinned buffer, high-water mark | A pinned buffer remains in physical memory during transfers. A high-water mark is the highest memory use recorded so far. |
+| Context, worker, supervisor | A CUDA context holds state for GPU work. A worker is the process doing inference. A supervisor starts and checks workers. |
+| Manifest, checksum, signature | A manifest lists the packaged files. A checksum identifies their contents. A signature lets a verifier with a trusted key confirm the signer approved the checksum. |
 | ROCm, Vulkan compute | AMD's GPU computing platform and a cross-vendor API that can run parallel computations. Both are possible later targets. |
 | Dynamic batch, convolution, attention, quantization | A variable number of inputs, a sliding weighted filter, a method for combining information according to relevance, and the use of a smaller set of numeric values to represent model data. |

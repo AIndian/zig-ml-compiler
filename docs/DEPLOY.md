@@ -1,6 +1,6 @@
 # Running an ONNX model from Zig or C
 
-[Quick start](../README.md#load-a-model-from-disk) · [C header](../include/zig_ml.h) · [CUDA setup](CUDA.md#setup-and-checks) · [Validation and timings](../benchmarks/V05.md)
+[Quick start](../README.md#load-a-model-from-disk) · [C header](../include/zig_ml.h) · [CUDA setup](CUDA.md#setup-and-checks) · [Validation and timings](../benchmarks/V10.md) · [Packaging and rollback](PACKAGING.md)
 
 Use the included [demo model](../tests/models/demo.onnx) to check an installation. It stores two sets of weights and biases and one ReLU. The C and Zig programs feed it the same two input rows as [the original example](../src/main.zig). The expected output is `[7.5, -2.5]`.
 
@@ -23,7 +23,7 @@ The installed header is `include/zig_ml.h`. Windows puts `zig_ml.dll` beside the
 
 ## Supported files
 
-ONNX describes a graph and its data. The [IR version](https://onnx.ai/onnx/repo-docs/IR.html) identifies the file schema. An opset fixes the operator definitions. v0.5 reads **IR 9 and exactly one standard-domain opset 13**. The [schema reader](../src/onnx/proto.zig) accepts one named graph with one FP32 matrix input, fixed positive dimensions, topologically ordered nodes and up to 16 matrix outputs. Give each produced value a unique name. Graph outputs are concatenated in declaration order.
+ONNX describes a graph and its data. The [IR version](https://onnx.ai/onnx/repo-docs/IR.html) identifies the file schema. An opset fixes the operator definitions. The importer reads **IR 9 and exactly one standard-domain opset 13**. The [schema reader](../src/onnx/proto.zig) accepts one named graph with one FP32 matrix input, fixed positive dimensions, topologically ordered nodes and up to 16 matrix outputs. Give each produced value a unique name. Graph outputs are concatenated in declaration order.
 
 | Operator | Accepted form | What the compiler does |
 | --- | --- | --- |
@@ -99,4 +99,4 @@ Serialize operations on a handle. Keep the CUDA thread and device unchanged thro
 
 ## Check the installation
 
-Run `zig build test` for CPU-only tests or `zig build test -Dcuda=true` with hardware. Repeat with `-Doptimize=fast`. The [validation script](../benchmarks/onnx_validate.py) regenerates each example in memory, checks it against the committed bytes, then compares CPU and CUDA outputs with ONNX Runtime. Python is only needed for this cross-check. See [the measured results](../benchmarks/V05.md) for versions and commands.
+Run `zig build test` for CPU-only tests or `zig build test -Dcuda=true` with hardware. Repeat with `-Doptimize=fast`. The [validation script](../benchmarks/onnx_validate.py) regenerates each example in memory, checks it against the committed bytes, then compares CPU and CUDA outputs with ONNX Runtime. Python is only needed for this cross-check. See [the measured results](../benchmarks/V10.md) for versions and commands.

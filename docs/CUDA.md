@@ -1,6 +1,6 @@
 # Running Zig ML graphs on NVIDIA GPUs
 
-[Quick start](../README.md#run-the-same-model-on-nvidia-cuda) · [Code walkthrough](WALKTHROUGH.md) · [Measured results](../benchmarks/V05.md)
+[Quick start](../README.md#run-the-same-model-on-nvidia-cuda) · [Code walkthrough](WALKTHROUGH.md) · [Measured results](../benchmarks/V10.md) · [Stress and recovery checks](QUALIFICATION.md)
 
 Use the CPU for the default build. Pass `-Dcuda=true` to expose `ml.cuda` and the GPU commands. Both backends take a verified schedule from `ml.compile`, `ml.compileGraph` or `ml.GraphPlan(capacity).init`. The CUDA preparation step picks algorithms, uploads the parameters and makes a GPU model. Fixed models can also opt into [measured selection](#choosing-a-device).
 

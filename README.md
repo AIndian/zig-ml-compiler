@@ -1,8 +1,12 @@
 # zig-ml-compiler
 
-A Zig compiler for dense neural networks on CPUs and NVIDIA GPUs. The v0.5
-development build imports fixed-shape ONNX models and exposes a versioned
-C interface. The Zig API also supports measured device selection, cuBLASLt
+A Zig compiler for dense neural networks on CPUs and NVIDIA GPUs. The v1.0
+development build adds a 24-hour correctness and memory test, a CUDA recovery
+drill and verifiable deployment packages. The [full-day run](benchmarks/V10.md#full-day-stress-test)
+passed on an RTX 5090 and Ryzen 7 9800X3D. Production qualification remains open.
+
+The compiler imports fixed-shape ONNX models and exposes a versioned C interface.
+The Zig API also supports measured device selection, cuBLASLt
 tuning, CUDA Graph replay and FP16 products.
 Branching graphs, residual connections and multiple outputs work on both devices.
 Compile a fixed model ahead of time or prepare a plan from runtime dimensions.
@@ -15,6 +19,9 @@ Both paths use the same shape checks, fusion rules and memory planner.
 - [Production roadmap](ROADMAP.md) sets out the CPU and GPU performance targets, CUDA implementation plan and release criteria.
 - [CUDA guide](docs/CUDA.md) explains GPU setup, memory ownership, execution and profiling.
 - [Deployment guide](docs/DEPLOY.md) covers supported ONNX files, resource limits, C ABI v1 and Zig usage.
+- [Qualification guide](docs/QUALIFICATION.md) covers the test matrix, full-day stress test, memory limits and worker restart.
+- [Packaging and rollback](docs/PACKAGING.md) explains archive creation, signing, verification and restoring an earlier build.
+- [v1.0 development results](benchmarks/V10.md) compare CPU and GPU performance with v0.5 and the CPU fixture built with Jane Street OxCaml.
 - [v0.5 results and raw samples](benchmarks/V05.md) compare v0.4 and OxCaml and verify both backends against ONNX Runtime.
 - [v0.4 results and raw samples](benchmarks/V04.md) compare v0.3, Jane Street OxCaml, OpenBLAS, CPU/GPU selection, replay and FP16 accuracy.
 - [v0.3 measurements](benchmarks/V03.md) compare CPU and GPU latency, transfer costs, v0.2 and OxCaml.

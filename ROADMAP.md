@@ -95,6 +95,8 @@ Add a versioned C-compatible interface around Zig with explicit create, prepare,
 
 ### 1.0 · Qualify releases
 
+**Implementation update, December 23, 2026.** [v1.0 development code](https://github.com/AIndian/zig-ml-compiler/commit/cb2020a) adds concurrent correctness and memory checks, simulated device loss and replacement workers, an opt-in nightly GPU workflow and [package verification](docs/PACKAGING.md). The Windows 24-hour test passed all 1,440 checkpoints on one RTX 5090. See the [qualification procedure](docs/QUALIFICATION.md) and [results against v0.5 and OxCaml](benchmarks/V10.md) for performance, hardware and release limits. Production release remains on hold.
+
 - Run correctness tests on every change and nightly on each supported GPU configuration. Use a self-hosted GPU runner for trusted revisions. Publish exact tested combinations of OS, architecture, toolkit, driver, Zig and precision.
 - Run a 24-hour mixed-size workload with concurrent requests. Require zero wrong results, crashes or outstanding allocations after teardown. Compare warmed memory high-water marks against the configured limit. Test device loss and a full worker restart.
 - Expose structured errors, per-backend latency, peak memory, selection reasons and fallback counts. Keep inputs and weights out of logs. Demonstrate disabling a faulty backend and rolling back to the previous package.
