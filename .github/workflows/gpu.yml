@@ -3,6 +3,12 @@ on:
   schedule:
     - cron: "37 8 * * *"
   workflow_dispatch:
+    inputs:
+      full_day:
+        description: Run one continuous 24-hour stress test per enabled platform
+        type: boolean
+        required: true
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -10,21 +16,111 @@ concurrency:
   cancel-in-progress: false
 jobs:
   qualify:
-    if: github.repository == 'AIndian/zig-ml-compiler' && github.ref == 'refs/heads/main' && vars.ENABLE_GPU_CI == 'true'
-    runs-on: [self-hosted, windows, x64, zigml-cuda]
-    timeout-minutes: 30
+    if: >-
+      github.repository == 'AIndian/zig-ml-compiler' &&
+      github.ref == 'refs/heads/main' &&
+      (vars.ENABLE_GPU_CI == 'true' || vars.ENABLE_LINUX_GPU_CI == 'true')
+    strategy:
+      fail-fast: false
+      # A Windows runner and its WSL2 guest can share one physical GPU.
+      max-parallel: 1
+      matrix:
+        platform: >-
+          ${{ fromJSON(vars.ENABLE_GPU_CI == 'true' && vars.ENABLE_LINUX_GPU_CI == 'true'
+              && '["windows","linux"]' || vars.ENABLE_LINUX_GPU_CI == 'true'
+              && '["linux"]' || '["windows"]') }}
+    runs-on: [self-hosted, "${{ matrix.platform }}", x64, zigml-cuda]
+    timeout-minutes: ${{ inputs.full_day && 1560 || 45 }}
+    env:
+      EVIDENCE: zig-out/ci-${{ github.run_id }}-${{ github.run_attempt }}
+      PY: ${{ matrix.platform == 'windows' && 'py -3.13' || 'python3' }}
+      EXE: ${{ matrix.platform == 'windows' && '.exe' || '' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        id: checkout
         with:
           persist-credentials: false
-      - name: Check preinstalled toolchain
-        shell: pwsh
+      - name: Record and check the preinstalled toolchain
+        shell: bash
         run: |
-          if ((zig version) -ne (Get-Content .zigversion -Raw).Trim()) { throw 'Wrong Zig version' }
-          nvidia-smi --query-gpu=name,driver_version --format=csv
+          ${{ env.PY }} -B - <<'PYTHON'
+          import json, os, platform, shutil, subprocess, sys
+          from pathlib import Path
+
+          evidence = Path(os.environ["EVIDENCE"])
+          evidence.mkdir(parents=True)
+          def read(*args):
+              exe = shutil.which(args[0])
+              if not exe:
+                  sys.exit(f"Missing {args[0]} on PATH")
+              return subprocess.check_output([exe, *args[1:]], text=True).strip()
+          versions = dict(
+              revision=read("git", "rev-parse", "HEAD"),
+              os=platform.platform(), arch=platform.machine(), python=platform.python_version(),
+              zig=read("zig", "version"), toolkit=read("nvcc", "--version"),
+              sanitizer=read("compute-sanitizer", "--version"),
+              gpu=read("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
+                       "--format=csv").splitlines(),
+          )
+          data = json.dumps(versions, indent=2)
+          print(data)
+          (evidence / "versions.json").write_text(data + "\n", encoding="utf-8")
+          if versions["revision"] != os.environ["GITHUB_SHA"]:
+              sys.exit("Unexpected checkout")
+          if versions["zig"] != Path(".zigversion").read_text().strip() or sys.version_info < (3, 12):
+              sys.exit("Wrong Zig or Python version")
+          PYTHON
+      - run: ${{ env.PY }} -B -m unittest discover -s scripts
       - run: zig build test -Dcuda=true --summary all
       - run: zig build test -Dcuda=true -Doptimize=fast --summary all
       - run: zig build stress-bin recovery-bin -Dcuda=true -Doptimize=fast
-      - run: py -3.13 -B scripts/soak.py smoke.jsonl --seconds 60 --interval 10
-      - run: py -3.13 -B scripts/recovery.py recovery.json
-      - run: compute-sanitizer --tool memcheck --leak-check full --error-exitcode 77 ./zig-out/bin/stress.exe 3 1
+      - name: Check CUDA memory and leaks
+        run: >-
+          compute-sanitizer --tool memcheck --leak-check full --error-exitcode 77
+          ./zig-out/bin/stress${{ env.EXE }} 3 1 > ${{ env.EVIDENCE }}/memcheck.log 2>&1
+      - name: Simulate a lost CUDA context
+        run: ${{ env.PY }} -B scripts/recovery.py ${{ env.EVIDENCE }}/recovery.json
+      - name: Destroy a private worker context and restart
+        run: ${{ env.PY }} -B scripts/recovery.py ${{ env.EVIDENCE }}/context.json --destroy-context
+      - name: Run the mixed CPU and GPU workload
+        run: >-
+          ${{ env.PY }} -B scripts/soak.py ${{ env.EVIDENCE }}/stress.jsonl
+          ${{ inputs.full_day && '--require-day' || '--seconds 60 --interval 10' }}
+      - name: Verify the stress log
+        shell: bash
+        run: >-
+          ${{ env.PY }} -B scripts/soak.py ${{ env.EVIDENCE }}/stress.jsonl --verify
+          ${{ inputs.full_day && '--require-day' || '' }}
+          > ${{ env.EVIDENCE }}/summary.json
+      - name: Verify the simulated recovery log
+        run: ${{ env.PY }} -B scripts/recovery.py ${{ env.EVIDENCE }}/recovery.json --summarize
+      - name: Verify the real context recovery log
+        run: ${{ env.PY }} -B scripts/recovery.py ${{ env.EVIDENCE }}/context.json --summarize --destroy-context
+      - name: Match logs to checkout and worker binaries
+        shell: bash
+        run: |
+          ${{ env.PY }} -B - <<'PYTHON'
+          import hashlib, json, os, sys
+          from pathlib import Path
+
+          root = Path(os.environ["EVIDENCE"])
+          def check(name, revision_field, worker):
+              with (root / name).open(encoding="utf-8") as f:
+                  info = json.loads(f.readline()) if name.endswith(".jsonl") else json.load(f)
+              binary = Path("zig-out/bin") / (worker + os.environ.get("EXE", ""))
+              if (info[revision_field] != os.environ["GITHUB_SHA"]
+                      or info["worker_sha256"] != hashlib.sha256(binary.read_bytes()).hexdigest()):
+                  sys.exit(f"Wrong revision or worker in {name}")
+          check("stress.jsonl", "revision", "stress")
+          check("recovery.json", "checkout_revision", "recovery")
+          check("context.json", "checkout_revision", "recovery")
+          print((root / "summary.json").read_text(encoding="utf-8"))
+          PYTHON
+      - name: Preserve available diagnostics
+        if: always() && steps.checkout.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cuda-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.EVIDENCE }}/
+          if-no-files-found: error
+          retention-days: 30

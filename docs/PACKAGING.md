@@ -67,3 +67,36 @@ Set `$releaseKey` to an authorized local signing key file. The private key stays
 3. To disable CUDA, create new handles with `ZML_CPU` or launch the verified CPU package. Rerun the demo and an application-specific validation batch before accepting traffic. Record the backend change and the failed status. Avoid logging input data or weights.
 4. For a full rollback, verify the previous package and signature against the separately provisioned signer policy. Unpack to a clean, separate directory and restart the worker with that directory’s binaries, libraries and matching model files. Avoid replacing a mapped library in place.
 5. Confirm `zml_abi_version()`, run both example callers and repeat a representative application request. Compare the result, memory high-water mark and latency with the previous qualification record. Resume traffic only when these checks pass. Keep the failed version isolated for investigation.
+
+## Rehearse a signed rollback
+
+The [rollback tool](../scripts/rollback.py) tests two native packages in a private temporary directory. It leaves the active installation and system GPU settings untouched. Use a trusted Git clone containing the baseline and current commit, a matching Zig distribution, Python 3.12 or later and OpenSSH with `ssh-keygen -Y` support. The CUDA check requires a visible GPU. Use a fresh report path and an unused directory for retained packages.
+
+Windows PowerShell
+
+```powershell
+py -3.13 -B scripts/rollback.py rehearse zig-out/rollback.json --baseline f8a9619 --zig-root .tools/zig-x86_64-windows-0.17.1 --backend cuda --retain-dir zig-out/rollback-test
+if ($LASTEXITCODE) { throw "Rollback rehearsal failed" }
+```
+
+Linux
+
+```sh
+mkdir -p zig-out
+python3 -B scripts/rollback.py rehearse zig-out/rollback.json --baseline f8a9619 --zig-root "$ZIG_ROOT" --backend cuda --retain-dir zig-out/rollback-test
+```
+
+`rehearse` builds the selected baseline and `HEAD` with `-Doptimize=fast` from Git exports. It uses the current packager and notices for both versions because v0.5 predates the package format. Both builds use a disposable Ed25519 signing key. The tool removes the private key before verification. Optional `--retain-dir` keeps only the two ZIP files, checksums, signatures and public test policy. The test principal is `zig-ml-disposable-test`. These artifacts demonstrate the signing procedure and carry no release authorization.
+
+For signed production candidates, use `verify` with both exact versions and a separately provisioned policy. The same principal and policy must authorize both packages. This command never needs a private key. Use the signing procedure above when creating new release artifacts.
+
+```powershell
+py -3.13 -B scripts/rollback.py verify zig-out/rollback-signed.json --candidate $newZip --candidate-version $newVersion --previous $oldZip --previous-version $oldVersion --backend cuda --allowed-signers $trustedSigners --identity $releaseIdentity
+if ($LASTEXITCODE) { throw "Signed rollback failed" }
+```
+
+The drill requires the previous package to have a lower numeric `major.minor.patch`. Both versions must match the requested backend, native platform, ABI 1 and demo model hash. The tool validates both archives before executing either one. A negative check appends a byte to a temporary copy, updates its checksum and retains the original signature. Expect one signature failure, followed by verification of the unchanged candidate.
+
+Each installation receives a fresh ABI probe and separate C and Zig caller processes. With `--backend cuda`, the candidate must pass CPU and CUDA inference. The tool then hides GPUs only from new child processes. It requires explicit CUDA to return status 6 without predictions, verifies CPU fallback and launches the previous package with normal GPU visibility. Both CPU and GPU predictions must pass again. For a CPU-only host use `--backend cpu` to check CPU execution and rejection of CUDA requests.
+
+Require an exit status of zero and a fresh JSON report with `passed` set to true. The report records package, library, demo and policy fingerprints, the checked backends, the signing mode and the rehearsal revisions when available. A successful drill covers packaged demo workers. A service rollout still needs validation against application workloads and the approved release policy.

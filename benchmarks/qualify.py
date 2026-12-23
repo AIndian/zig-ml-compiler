@@ -1,0 +1,198 @@
+"""Collect and validate the v1.0 workload matrix. All timed work runs in Zig."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import shutil
+from statistics import mean, median
+import subprocess
+import sys
+import time
+
+if __package__:
+    from . import cuda_collect as common
+else:
+    import cuda_collect as common
+
+CASES = [("tiny", 3, 5, 7), ("tiny", 17, 127, 131)]
+CASES += [("sweep", m, k, k) for k in (128, 512, 2048) for m in (1, 4, 16, 64, 256)]
+CASES += [("large", k, k, k) for k in (1024, 4096)]
+CASES += [("demo", 2, 2, 1), ("three_layer", 16, 128, 128), ("residual", 16, 128, 128)]
+BUILD = ["build", "qualify-bin", "-Dcuda=true", "-Doptimize=fast"]
+MIN_RUNS = 5
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def modes(case):
+    kind, m, _, _ = case
+    if kind == "sweep":
+        return ["cpu", "host", "auto", "resident", "queued"]
+    if kind == "large":
+        return ([] if m == 4096 else ["cpu"]) + ["host", "resident", "direct", "queued"]
+    return ["cpu", "host", "resident", "queued"]
+
+
+def validate_case(row, case, rep):
+    kind, m, k, n = case
+    require(row["case"] == dict(kind=kind, m=m, k=k, n=n), "missing or misordered workload")
+    require((row["optimize"], row["threads"], row["precision"], row["warmups"])
+            == ("fast", 1, "fp32", 20), "incorrect build or warmup count")
+    require(min(row[x] for x in ("open_ns", "prepare_ns", "first_host_ns", "explicit_device_bytes")) > 0
+            and row["first_cpu_ns"] >= 0, "invalid cold timing or allocations")
+    order = common.rotate(modes(case), rep + CASES.index(case))
+    require([r["mode"] for r in row["results"]] == order, "incorrect mode order")
+    for result in row["results"]:
+        mode = result["mode"]
+        group = 50 if mode == "queued" or (mode == "cpu" and m <= 3 and k < 128) else 1
+        wall, events = result["wall_ns"], result["event_ns"]
+        require(result["checked"] == m*n, "wrong number of checked outputs")
+        require(result["calls_per_sample"] == group and len(wall) == 1000 // group
+                and len(events) == (0 if mode in ("cpu", "auto") else len(wall)),
+                "invalid timing count")
+        require(all(type(t) is int and t > 0 for t in wall)
+                and all(type(t) is int and t >= 0 for t in events), "invalid timing")
+    if kind == "sweep":
+        d = row["decision"]
+        require(d["cache_hit"] is True and d["reason"] == "measured"
+                and min(d["cuda_ns"], d["cpu_ns"], row["calibration_ns"]) > 0
+                and d["device"] == ("cuda" if d["cuda_ns"] < d["cpu_ns"] else "cpu"),
+                "missing or inconsistent automatic selection")
+    if kind == "large":
+        t = row["tuning"]
+        times = t["median_ns"][:t["count"]]
+        require(1 <= len(times) == t["count"] <= 4 and min(times) > 0
+                and times.index(min(times)) == t["selected"]
+                and t["workspace_bytes"][t["selected"]] == row["workspace_bytes"] <= 8 << 20,
+                "invalid cuBLASLt selection")
+
+
+def collect(zig, repetitions):
+    output = common.output
+    require(repetitions >= MIN_RUNS, "need at least five independent processes")
+    require(not output("git", "status", "--porcelain", "--", "build.zig", "build.zig.zon", "src",
+                       "benchmarks/qualify.py", "benchmarks/cuda_collect.py"), "commit the sources first")
+    meta = dict(revision=output("git", "rev-parse", "HEAD"), os=platform.platform(), zig=output(zig, "version"),
+                processor=common.cpu_name(), build=BUILD, processes=repetitions,
+                gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
+    if shutil.which("nvidia-smi"):
+        meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
+                              "--format=csv,noheader").splitlines()
+    start = time.monotonic_ns()
+    subprocess.run([zig, *BUILD], cwd=common.ROOT, check=True)
+    meta["build_ns"] = time.monotonic_ns() - start
+    exe = common.ROOT / "zig-out/bin" / ("qualify.exe" if os.name == "nt" else "qualify")
+    runs = []
+    for rep in range(repetitions):
+        load = common.gpu_snapshot()
+        rows = []
+        peak = 0
+        with subprocess.Popen([exe, str(rep)], stdout=subprocess.PIPE) as proc:
+            try:
+                for line in proc.stdout:
+                    row = json.loads(line)
+                    case = CASES[(len(rows) + rep*5) % len(CASES)]
+                    validate_case(row, case, rep)
+                    rows.append(row)
+                    if sys.platform.startswith("linux"):
+                        try:
+                            for entry in Path(f"/proc/{proc.pid}/status").read_text().splitlines():
+                                if entry.startswith("VmHWM:"):
+                                    peak = max(peak, int(entry.split()[1])*1024)
+                        except (FileNotFoundError, ProcessLookupError):
+                            pass
+            except BaseException:
+                proc.kill()
+                raise
+            if proc.wait():
+                raise subprocess.CalledProcessError(proc.returncode, proc.args)
+            peak = common.peak_bytes(proc) or peak
+        require(len(rows) == len(CASES), "worker ended early")
+        runs.append(dict(round=rep, gpu_before=load, process_peak_bytes=peak, rows=rows))
+        print(f"Verified process {rep+1}/{repetitions}", flush=True)
+    return dict(metadata=meta, runs=runs)
+
+
+def stats(values):
+    ordered = sorted(values)
+    return dict(median=median(ordered), p95=ordered[math.ceil(.95*len(ordered))-1],
+                p99=ordered[math.ceil(.99*len(ordered))-1])
+
+
+def summarize(data):
+    runs, meta = data["runs"], data["metadata"]
+    require(len(runs) == meta["processes"] >= MIN_RUNS, "missing processes")
+    grouped = {case: [] for case in CASES}
+    gpu = runs[0]["rows"][0]["gpu"]
+    calls = 0
+    for rep, run in enumerate(runs):
+        require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
+        for case, row in zip(common.rotate(CASES, rep*5), run["rows"], strict=True):
+            validate_case(row, case, rep)
+            require(row["gpu"] == gpu and row["zig"] == meta["zig"], "device or toolchain changed")
+            grouped[case].append(row)
+            calls += 1000 * len(row["results"])
+
+    matches = instances = decisions = 0
+    rates = []
+    print("Pooled wall time per call in microseconds, median/p95/p99, examples per second")
+    for case, rows in grouped.items():
+        print(*case)
+        results = [{r["mode"]: r for r in row["results"]} for row in rows]
+        for mode in modes(case):
+            samples = [r[mode] for r in results]
+            values = [t / item["calls_per_sample"] for item in samples for t in item["wall_ns"]]
+            event = [t / item["calls_per_sample"] for item in samples for t in item["event_ns"]]
+            summary = stats(values)
+            print(" ", mode, *(round(t/1e3, 4) for t in summary.values()), round(case[1]*1e9/mean(values)),
+                  "event median us", round(median(event)/1e3, 4) if event else "-")
+        if case[0] == "sweep":
+            ratios = [median(r["auto"]["wall_ns"]) /
+                      min(median(r["cpu"]["wall_ns"]), median(r["host"]["wall_ns"])) for r in results]
+            matches += median(ratios) <= 1.10
+            instances += sum(value <= 1.10 for value in ratios)
+            decisions += len(rows)
+            print("  auto/faster median", round(median(ratios), 4),
+                  "GPU choices", sum(row["decision"]["device"] == "cuda" for row in rows))
+        if case[0] == "large":
+            ratio = median(mean(r["direct"]["wall_ns"]) / mean(r["resident"]["wall_ns"]) for r in results)
+            rates.append(ratio)
+            print("  resident/direct throughput", round(ratio, 4))
+    sweep = sum(s[0] == "sweep" for s in CASES)
+    print("Timed calls", calls, "within 10% of faster backend", matches, "/", sweep, "shapes and",
+          instances, "/", decisions, "individual decisions")
+    print("Peak working set bytes", max(run["process_peak_bytes"] for run in runs),
+          "peak explicit GPU bytes", max(r["explicit_device_bytes"] for run in runs for r in run["rows"]))
+    return matches / sweep >= .90 and instances / decisions >= .90 and min(rates) >= .90
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("file", type=Path)
+    parser.add_argument("--zig", default="zig")
+    parser.add_argument("--processes", type=int, default=MIN_RUNS)
+    parser.add_argument("--summarize", action="store_true")
+    parser.add_argument("--enforce", action="store_true", help="Exit nonzero on a performance target miss")
+    args = parser.parse_args()
+    if args.summarize:
+        data = json.loads(args.file.read_bytes())
+    else:
+        zig = shutil.which(args.zig)
+        if not zig or args.file.exists():
+            parser.error("Use a valid Zig executable and a new output file")
+        data = collect(str(Path(zig).resolve()), args.processes)
+        with args.file.open("x", encoding="utf-8", newline="\n") as f:
+            print(json.dumps(data, separators=(",", ":"), allow_nan=False), file=f)
+    passed = summarize(data)
+    print("Matrix performance targets", "PASS" if passed else "HOLD")
+    if args.enforce and not passed:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
