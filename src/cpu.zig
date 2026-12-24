@@ -39,15 +39,29 @@ inline fn productTile(
     out: []f32,
 ) void {
     var sums: [rows][vectors]Vec = @splat(@splat(@splat(0)));
-    for (0..k) |p| {
-        var weights: [vectors]Vec = undefined;
-        inline for (0..vectors) |v| {
-            weights[v] = b[p * n + panel + v * lanes ..][0..lanes].*;
+    if (vectors == 2) {
+        // Keep the original two-vector inner loop for full row tiles.
+        for (0..k) |p| {
+            const base = p * n + panel;
+            const lo: Vec = b[base..][0..lanes].*;
+            const hi: Vec = b[base + lanes ..][0..lanes].*;
+            inline for (0..rows) |r| {
+                const x: Vec = @splat(a[(first + r) * k + p]);
+                sums[r][0] += x * lo;
+                sums[r][1] += x * hi;
+            }
         }
-        inline for (0..rows) |r| {
-            const x: Vec = @splat(a[(first + r) * k + p]);
+    } else {
+        for (0..k) |p| {
+            var weights: [vectors]Vec = undefined;
             inline for (0..vectors) |v| {
-                sums[r][v] += x * weights[v];
+                weights[v] = b[p * n + panel + v * lanes ..][0..lanes].*;
+            }
+            inline for (0..rows) |r| {
+                const x: Vec = @splat(a[(first + r) * k + p]);
+                inline for (0..vectors) |v| {
+                    sums[r][v] += x * weights[v];
+                }
             }
         }
     }

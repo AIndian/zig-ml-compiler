@@ -74,6 +74,17 @@ def validate_case(row, case, rep, balanced=False):
                 and min(d["cuda_ns"], d["cpu_ns"], row["calibration_ns"]) > 0
                 and d["device"] == ("cuda" if d["cuda_ns"] < d["cpu_ns"] else "cpu"),
                 "missing or inconsistent automatic selection")
+        # Older snapshots recorded only the winning GPU time. Check both
+        # routes when the runner reports independent transfer measurements.
+        if "direct_ns" in d or "staged_ns" in d:
+            size = 4 * m * (k + n)
+            eligible = size <= 1 << 20
+            direct, staged = d.get("direct_ns"), d.get("staged_ns")
+            require(type(direct) is int and direct > 0 and "staged_ns" in d
+                    and d.get("pinned_bytes") == (size if eligible else 0)
+                    and ((type(staged) is int and staged > 0) if eligible else staged is None)
+                    and d["cuda_ns"] == (min(direct, staged) if eligible else direct),
+                    "inconsistent CUDA transfer calibration")
     if kind == "large":
         t = row["tuning"]
         times = t["median_ns"][:t["count"]]

@@ -20,8 +20,14 @@ pub const Decision = struct {
     cache_hit: bool = false,
     cpu_ns: u64 = 0,
     cuda_ns: u64 = 0,
+    direct_ns: u64 = 0,
+    staged_ns: ?u64 = null,
     /// Host bytes used to measure the CUDA candidate, even if CPU won.
     pinned_bytes: usize = 0,
+
+    pub fn useStaging(self: Decision) bool {
+        return self.device == .cuda and (self.staged_ns orelse return false) < self.direct_ns;
+    }
 };
 
 pub fn Auto(comptime Model: type) type {
@@ -97,7 +103,9 @@ pub fn Auto(comptime Model: type) type {
 
             self.gpu = try cuda.prepare(api, Model.plan, self.params, .{ .workspace_limit = limit }, d);
             self.request = try self.gpu.?.request(d);
-            if (@sizeOf(Staging) != 0 and @sizeOf(Staging) <= options.pinned_limit) {
+            if (@sizeOf(Staging) != 0 and @sizeOf(Staging) <= options.pinned_limit and
+                (!hit or cache.decision.useStaging()))
+            {
                 var memory: ?*anyopaque = null;
                 d.operation = "cudaMallocHost";
                 try d.runtime(api.cudaMallocHost(&memory, @sizeOf(Staging)));
@@ -111,9 +119,21 @@ pub fn Auto(comptime Model: type) type {
             self.decision = try self.calibrate(io, sample.?);
             if (self.decision.reason == .measured and self.staging != null)
                 self.decision.pinned_bytes = @sizeOf(Staging);
-            if (self.decision.device == .cpu) self.release();
+            if (self.decision.device == .cpu) {
+                self.release();
+            } else if (!self.decision.useStaging()) {
+                self.freeStaging();
+            }
             if (self.decision.reason == .measured)
                 cache.* = .{ .key = key, .decision = self.decision };
+        }
+
+        fn valid(expected: *const Output, output: *const Output) bool {
+            for (expected, output) |a, b| {
+                if (!std.math.isFinite(a) or !std.math.isFinite(b) or @abs(a - b) > 1e-5 + 1e-4 * @abs(a))
+                    return false;
+            }
+            return true;
         }
 
         fn calibrate(self: *Self, io: std.Io, sample: *const Input) !Decision {
@@ -124,40 +144,54 @@ pub fn Auto(comptime Model: type) type {
             defer alloc.destroy(expected);
             const output = try alloc.create(Output);
             defer alloc.destroy(output);
+            const staged = if (self.staging != null) try alloc.create(Output) else null;
+            defer if (staged) |p| alloc.destroy(p);
 
             // Production reuses the same backend. Alternating every call can
             // evict CPU weights and includes GPU wake-up costs on each trial.
-            // Warm each block independently and reverse the order each pass.
+            // Rotate the three paths so each gets the first, middle and last
+            // position once. Without staging, alternate the two remaining paths.
             const blocks = 3;
             const per_block = 9;
             const warmups = 6;
-            var cpu_ns: [blocks * per_block]u64 = undefined;
-            var gpu_ns: [blocks * per_block]u64 = undefined;
+            const Path = enum { cpu, direct, pinned };
+            const paths: []const Path = if (staged != null) &.{ .cpu, .pinned, .direct } else &.{ .cpu, .direct };
+            var timings: [3][blocks * per_block]u64 = undefined;
             for (0..blocks) |block| {
-                for (0..2) |j| {
-                    const use_cpu = (block + j) % 2 == 0;
-                    const timings = if (use_cpu) &cpu_ns else &gpu_ns;
+                for (0..paths.len) |j| {
+                    const path = paths[(block + j) % paths.len];
                     for (0..warmups + per_block) |i| {
                         const start = clock.now(io);
-                        if (use_cpu) {
-                            std.mem.doNotOptimizeAway(sample);
-                            Model.run(sample, self.params, scratch, expected);
-                            std.mem.doNotOptimizeAway(expected);
-                        } else try self.runCuda(sample, output);
+                        switch (path) {
+                            .cpu => {
+                                std.mem.doNotOptimizeAway(sample);
+                                Model.run(sample, self.params, scratch, expected);
+                                std.mem.doNotOptimizeAway(expected);
+                            },
+                            .direct => try self.request.?.run(sample, output),
+                            .pinned => try self.runCuda(sample, staged.?),
+                        }
                         const ns: u64 = @intCast(start.durationTo(clock.now(io)).toNanoseconds());
-                        if (i >= warmups) timings[block * per_block + i - warmups] = ns;
+                        if (i >= warmups) timings[@backingInt(path)][block * per_block + i - warmups] = ns;
                     }
                 }
-                for (expected, output) |a, b| {
-                    if (!std.math.isFinite(a) or !std.math.isFinite(b) or @abs(a - b) > 1e-5 + 1e-4 * @abs(a))
-                        return .{ .reason = .invalid_output };
-                }
+                if (!valid(expected, output) or (staged != null and !valid(expected, staged.?)))
+                    return .{ .reason = .invalid_output };
             }
-            std.mem.sort(u64, &cpu_ns, {}, std.sort.asc(u64));
-            std.mem.sort(u64, &gpu_ns, {}, std.sort.asc(u64));
-            const cpu = cpu_ns[cpu_ns.len / 2];
-            const gpu = gpu_ns[gpu_ns.len / 2];
-            return .{ .device = if (gpu < cpu) .cuda else .cpu, .reason = .measured, .cpu_ns = cpu, .cuda_ns = gpu };
+            for (timings[0..paths.len]) |*values| std.mem.sort(u64, values, {}, std.sort.asc(u64));
+            const middle = blocks * per_block / 2;
+            const cpu = timings[@backingInt(Path.cpu)][middle];
+            const direct = timings[@backingInt(Path.direct)][middle];
+            const pinned = if (staged != null) timings[@backingInt(Path.pinned)][middle] else null;
+            const gpu = @min(direct, pinned orelse direct);
+            return .{
+                .device = if (gpu < cpu) .cuda else .cpu,
+                .reason = .measured,
+                .cpu_ns = cpu,
+                .cuda_ns = gpu,
+                .direct_ns = direct,
+                .staged_ns = pinned,
+            };
         }
 
         // Always measure the whole host-to-host operation, including both
@@ -180,11 +214,15 @@ pub fn Auto(comptime Model: type) type {
             }
         }
 
+        fn freeStaging(self: *Self) void {
+            if (self.staging) |buffers| _ = self.gpu.?.api.cudaFreeHost(buffers);
+            self.staging = null;
+        }
+
         fn release(self: *Self) void {
             if (self.request) |*req| req.deinit();
-            if (self.staging) |buffers| _ = self.gpu.?.api.cudaFreeHost(buffers);
+            self.freeStaging();
             if (self.gpu) |*gpu| gpu.deinit();
-            self.staging = null;
             self.request = null;
             self.gpu = null;
         }

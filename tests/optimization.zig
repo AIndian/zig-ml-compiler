@@ -18,11 +18,12 @@ test "calibration rejects a bad intermediate block before it can be hidden by la
     const Fault = struct {
         threadlocal var original: *const cuda.Api = undefined;
         threadlocal var downloads: usize = 0;
+        threadlocal var corrupt: usize = 0;
         fn copy(dst: ?*anyopaque, src: ?*const anyopaque, bytes: usize, kind: c_int, stream: ?*anyopaque) callconv(.c) c_int {
             const rc = original.cudaMemcpyAsync(dst, src, bytes, kind, stream);
             if (rc != 0 or kind != 2) return rc;
             downloads += 1;
-            if (downloads == 15) {
+            if (downloads == corrupt) {
                 const sync = original.cudaStreamSynchronize(stream);
                 if (sync != 0) return sync;
                 const value: *f32 = @ptrCast(@alignCast(dst.?));
@@ -35,21 +36,25 @@ test "calibration rejects a bad intermediate block before it can be hidden by la
     defer api.close();
     var local = api;
     Fault.original = &api;
-    Fault.downloads = 0;
     local.cudaMemcpyAsync = Fault.copy;
     const Auto = cuda.Auto(Model);
-    var cache: Auto.Cache = .{};
-    var runner: Auto = .{};
-    defer runner.deinit();
-    try runner.init(std.testing.io, &local, &params, &x, &cache, .{});
-    try expect(Fault.downloads == 15);
-    try expect(runner.decision.reason == .invalid_output and runner.decision.device == .cpu);
-    try expect(cache.key == null and runner.request == null);
-    try expect(runner.staging == null and runner.decision.pinned_bytes == 0);
-    var scratch: [Model.scratch_len]f32 = undefined;
-    var y: [2]f32 = undefined;
-    try runner.run(&x, &scratch, &y);
-    try same(f32, &answer, &y);
+    // Inject at the last staged or direct download of the first pass.
+    for ([_]usize{ 15, 30 }) |target| {
+        Fault.downloads = 0;
+        Fault.corrupt = target;
+        var cache: Auto.Cache = .{};
+        var runner: Auto = .{};
+        defer runner.deinit();
+        try runner.init(std.testing.io, &local, &params, &x, &cache, .{});
+        try expect(Fault.downloads == 30);
+        try expect(runner.decision.reason == .invalid_output and runner.decision.device == .cpu);
+        try expect(cache.key == null and runner.request == null);
+        try expect(runner.staging == null and runner.decision.pinned_bytes == 0);
+        var scratch: [Model.scratch_len]f32 = undefined;
+        var y: [2]f32 = undefined;
+        try runner.run(&x, &scratch, &y);
+        try same(f32, &answer, &y);
+    }
 }
 
 test "automatic selection caches measurements, invalidates changes and falls back safely" {
@@ -95,8 +100,8 @@ test "automatic selection caches measurements, invalidates changes and falls bac
 
 const staged_bytes = (Model.input_len + Model.output_len) * @sizeOf(f32);
 
-// Use a real key and measured decision. Force only the device so even a
-// machine where the tiny model favors CPU exercises the CUDA cache hit.
+// Use a real key. Force the staged route for fault injection even on a
+// machine where the tiny model favors CPU or direct CUDA transfers.
 fn cachedCuda(api: *const cuda.Api) !cuda.Auto(Model).Cache {
     const Auto = cuda.Auto(Model);
     var cache: Auto.Cache = .{};
@@ -104,8 +109,38 @@ fn cachedCuda(api: *const cuda.Api) !cuda.Auto(Model).Cache {
     defer runner.deinit();
     try runner.init(std.testing.io, api, &params, &x, &cache, .{});
     try expect(cache.decision.reason == .measured and cache.decision.pinned_bytes == staged_bytes);
+    try expect(cache.decision.cuda_ns == @min(cache.decision.direct_ns, cache.decision.staged_ns.?));
     cache.decision.device = .cuda;
+    cache.decision.direct_ns = 2;
+    cache.decision.staged_ns = 1;
+    cache.decision.cuda_ns = 1;
     return cache;
+}
+
+test "cache hits avoid pinning for faster direct transfers and ties" {
+    const Fault = struct {
+        fn unexpected(_: *?*anyopaque, _: usize) callconv(.c) c_int {
+            return 2;
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    var local = api;
+    local.cudaMallocHost = Fault.unexpected;
+    var cache = try cachedCuda(&api);
+    cache.decision.direct_ns = 1;
+    for ([_]u64{ 1, 2 }) |staged_ns| {
+        cache.decision.staged_ns = staged_ns;
+        var runner: cuda.Auto(Model) = .{};
+        defer runner.deinit();
+        try runner.init(std.testing.io, &local, &params, null, &cache, .{});
+        try expect(runner.decision.cache_hit and !runner.decision.useStaging());
+        try expect(runner.request != null and runner.staging == null);
+        var scratch: [Model.scratch_len]f32 = undefined;
+        var y: [Model.output_len]f32 = undefined;
+        try runner.run(&x, &scratch, &y);
+        try same(f32, &answer, &y);
+    }
 }
 
 test "automatic dispatch respects the combined staging limit and invalidates a changed policy" {
@@ -118,7 +153,12 @@ test "automatic dispatch respects the combined staging limit and invalidates a c
     const io = std.testing.io;
     try runner.init(io, &api, &params, &x, &cache, .{ .pinned_limit = staged_bytes });
     try expect(runner.decision.pinned_bytes == staged_bytes);
-    try expect((runner.staging != null) == (runner.decision.device == .cuda));
+    try expect((runner.staging != null) == runner.decision.useStaging());
+    var cpu = runner.decision;
+    cpu.device = .cpu;
+    cpu.direct_ns = 2;
+    cpu.staged_ns = 1;
+    try expect(!cpu.useStaging());
     runner.deinit();
     try runner.init(io, &api, &params, null, &cache, .{ .pinned_limit = staged_bytes - 1 });
     try expect(!runner.decision.cache_hit and cache.key == null and runner.staging == null);
@@ -127,6 +167,7 @@ test "automatic dispatch respects the combined staging limit and invalidates a c
     for ([_]usize{ staged_bytes - 1, 0 }) |limit| {
         try runner.init(io, &api, &params, &x, &cache, .{ .pinned_limit = limit });
         try expect(runner.decision.reason == .measured and runner.decision.pinned_bytes == 0);
+        try expect(runner.decision.staged_ns == null and runner.decision.cuda_ns == runner.decision.direct_ns);
         runner.deinit();
         // Exercise the CUDA branch regardless of which backend won on this host.
         cache.decision.device = .cuda;

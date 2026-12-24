@@ -29,6 +29,18 @@ def fixture(index):
 
 
 class Matrix(unittest.TestCase):
+    def test_transfer_medians_and_staging_budget(self):
+        for index in (2, 16):
+            case = qualify.CASES[index]
+            row = fixture(index)
+            d = row["decision"]
+            d.update(pinned_bytes=1024 if index == 2 else 0,
+                     direct_ns=3 if index == 2 else 2, staged_ns=2 if index == 2 else None)
+            qualify.validate_case(row, case, 0)
+            for invalid in (dict(pinned_bytes=7), dict(cuda_ns=4), dict(staged_ns=0)):
+                with self.assertRaises(ValueError):
+                    qualify.validate_case(row | dict(decision=d | invalid), case, 0)
+
     def test_balanced_sweep_preserves_samples_and_cannot_replace_standard_data(self):
         case = qualify.CASES[2]
         row = fixture(2)

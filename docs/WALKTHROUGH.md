@@ -101,9 +101,9 @@ Run `zig build plan`. [`inspect.zig`](../src/inspect.zig) prints the following s
 [`src/cpu.zig`](../src/cpu.zig) contains the numerical routine. A **CPU** is the central processing unit. **SIMD** means single instruction, multiple data. It can perform the same arithmetic on several numbers together. Each position in a vector is called a **lane**. A **scalar** is one number.
 
 - [Lines 1–23](../src/cpu.zig#L1-L23) choose the vector width. `m` is the number of input rows, `k` the number of features being summed and `n` the output width. `[m,k] × [k,n]` produces `[m,n]`.
-- [Lines 24–65](../src/cpu.zig#L24-L65) compute a **tile**, a rectangle of results. Each row broadcasts one feature across several vectors of neighboring weights. Independent sums let the CPU work on several columns at once. Each result still accumulates features in order, then applies scaling, bias and ReLU when requested.
-- [Lines 68–109](../src/cpu.zig#L68-L109) cover full tiles of four or eight rows first. For smaller batches and remaining rows, the kernel takes groups of four, two or one and processes more columns at a time. For example, with 16 lanes one row can compute 128 columns together.
-- [Lines 110–143](../src/cpu.zig#L110-L143) handle the **tail**, the remaining columns. Each row resumes after its last completed tile. Full vectors run before individual scalar columns.
+- [Lines 25–78](../src/cpu.zig#L25-L78) compute a **tile**, a rectangle of results. Each row broadcasts one feature across several vectors of neighboring weights. Independent sums let the CPU work on several columns at once. Each result still accumulates features in order, then applies scaling, bias and ReLU when requested.
+- [Lines 82–123](../src/cpu.zig#L82-L123) cover full tiles of four or eight rows first. For smaller batches and remaining rows, the kernel takes groups of four, two or one and processes more columns at a time. For example, with 16 lanes one row can compute 128 columns together.
+- [Lines 124–157](../src/cpu.zig#L124-L157) handle the **tail**, the remaining columns. Each row resumes after its last completed tile. Full vectors run before individual scalar columns.
 
 ## 5. Read the benchmark and tests
 
@@ -126,10 +126,10 @@ A **checksum** is a quick summary. Swapping two predictions preserves their sum,
 | [root.zig 33](../src/root.zig#L33) | A single fused layer consumed scratch, mishandled duplicate ReLU or produced the wrong values. |
 | [root.zig 48](../src/root.zig#L48) | Alternating buffers, parameter offsets or a second call using the same scratch produced stale results. |
 | [root.zig 70](../src/root.zig#L70) | A wider layer late in a two-row network needed more live storage than planned. |
-| [cpu.zig 145](../src/cpu.zig#L145) | A narrow, full-vector or mixed-width product differed from simple scalar loops for one of four bias/activation combinations. |
-| [cpu.zig 176](../src/cpu.zig#L176) | Adding bias too early lost it during cancellation. In `f32`, adding 1 to `10²⁰` can round away. Summing `10²⁰` and `−10²⁰` first preserves the later bias of 1. |
-| [cpu.zig 188](../src/cpu.zig#L188) and [217](../src/cpu.zig#L217) | A short batch skipped a result, overwrote a neighboring value or changed the order of additions. |
-| [cpu.zig 236](../src/cpu.zig#L236) | A full tile, a partial row or a partial column differed from a scalar result. |
+| [cpu.zig 159](../src/cpu.zig#L159) | A narrow, full-vector or mixed-width product differed from simple scalar loops for one of four bias/activation combinations. |
+| [cpu.zig 190](../src/cpu.zig#L190) | Adding bias too early lost it during cancellation. In `f32`, adding 1 to `10²⁰` can round away. Summing `10²⁰` and `−10²⁰` first preserves the later bias of 1. |
+| [cpu.zig 202](../src/cpu.zig#L202) and [231](../src/cpu.zig#L231) | A short batch skipped a result, overwrote a neighboring value or changed the order of additions. |
+| [cpu.zig 250](../src/cpu.zig#L250) | A full tile, a partial row or a partial column differed from a scalar result. |
 | [plan.zig 222](../src/plan.zig#L222) | The compiler missed an empty dimension or incompatible inner width across 128 seeded trials. |
 | [reference.zig 46](../tests/reference.zig#L46) | A hand-computed 3×5×7 layer was wrong, or its first output failed to expose deliberately reversed bias. |
 | [reference.zig 96](../tests/reference.zig#L96) | The compiled result diverged from independent, unfused 64-bit calculations on a generated graph. |
@@ -189,7 +189,7 @@ zig build test
 zig build bench -Doptimize=fast
 ```
 
-The first command installs the demo into `zig-out/bin`. The next runs it, the third checks the 32 CPU-only tests, and the last times an optimized executable. The build **target** selects the system and processor. The **optimization mode** controls how aggressively Zig optimizes the generated instructions. Run debug tests as well as optimized tests.
+The first command installs the demo into `zig-out/bin`. The next runs it, the third checks the 34 CPU-only tests, and the last times an optimized executable. The build **target** selects the system and processor. The **optimization mode** controls how aggressively Zig optimizes the generated instructions. Run debug tests as well as optimized tests.
 
 ## 7. Check the build before deployment
 
@@ -204,7 +204,8 @@ The [extended queue benchmark](../benchmarks/compare_cuda.py) runs 1,000 groups 
 | [scripts/package.py](../scripts/package.py) | Checks the installed library and builds a ZIP with a manifest. [test_package.py](../scripts/test_package.py) checks archive consistency, tamper detection and signing requirements. |
 | [scripts/rollback.py](../scripts/rollback.py) | Checks signed packages before running the new version, an isolated CPU worker and the previous installation. [test_rollback.py](../scripts/test_rollback.py) checks policy and failure cases. |
 | [src/qualify.zig](../src/qualify.zig) | Builds 22 workloads, computes expected results, times each execution path and records device selection, mode order, workspace usage and tuning decisions. The [balanced diagnostic](QUALIFICATION.md#investigating-timing-order) varies the position of each timed block. |
-| [benchmarks/qualify.py](../benchmarks/qualify.py) | Launches fresh processes and verifies sample counts, comparison order and performance targets. [test_qualify.py](../scripts/test_qualify.py) checks the data requirements. |
+| [src/cuda/auto.zig](../src/cuda/auto.zig) | Compares CPU and GPU calls on a sample, caches the decision and runs new inputs. A reusable staging buffer holds host data during small CUDA transfers. [Optimization tests](../tests/optimization.zig) check allocation limits, stale results and cleanup on errors. |
+| [benchmarks/qualify.py](../benchmarks/qualify.py) | Launches fresh processes and verifies sample counts, order and performance. The [release check](QUALIFICATION.md#performance-qualification) also requires normal scheduling. [test_qualify.py](../scripts/test_qualify.py) checks the thresholds and rejects missing evidence. |
 | [.github/workflows/gpu.yml](../.github/workflows/gpu.yml) | Runs nightly smoke tests, recovery, manual endurance and optional performance checks on [trusted GPU runners](GPU_CI.md). [.github/actionlint.yaml](../.github/actionlint.yaml) declares the custom label for workflow validation. |
 | [Qualification guide](QUALIFICATION.md) and [v1.0 development report](../benchmarks/V10.md) | Explain the test procedure, measured results and remaining release requirements. |
 | [Packaging guide](PACKAGING.md) and [notices](NOTICES.md) | Cover verification, rollback and the dependencies included in each archive. |
@@ -266,6 +267,7 @@ These terms cover the graph implementation and proposed work. The CPU path is al
 | C interface, artifact, rollback | A C interface lets other languages call compiled Zig functions using shared calling rules. An artifact is a built or packaged output. Rollback restores a known working version. |
 | Soak test, checkpoint, watchdog | A soak test repeats work for an extended period. A checkpoint records progress. A watchdog stops a worker that fails to respond in time. |
 | Pinned buffer, high-water mark | A pinned buffer remains in physical memory during transfers. A high-water mark is the highest memory use recorded so far. |
+| CPU affinity, process priority | Affinity specifies which logical processors a worker can run on. Priority affects when the operating system schedules it. Pinning host memory for CUDA leaves both settings unchanged. |
 | Context, worker, supervisor | A CUDA context holds state for GPU work. A worker is the process doing inference. A supervisor starts and checks workers. |
 | Calibration, held-out input, direct control | Calibration measures candidate paths during model setup. A held-out input stays outside those trials. A direct control calls the same GPU library operation without the graph dispatcher. |
 | Private context, process replacement | A private context owns GPU resources belonging to one worker. Replacing the process starts a clean worker with new handles. |
