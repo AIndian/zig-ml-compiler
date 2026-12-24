@@ -1,9 +1,12 @@
 # zig-ml-compiler
 
 A Zig compiler for dense neural networks on CPUs and NVIDIA GPUs. The v1.0
-development build adds a 24-hour correctness and memory test, a CUDA recovery
-drill and verifiable deployment packages. The [full-day run](benchmarks/V10.md#full-day-stress-test)
-passed on an RTX 5090 and Ryzen 7 9800X3D. Production qualification remains open.
+development build tests 22 workloads, exercises private CUDA context loss,
+and verifies signed packages during rollback. The [full-day run](benchmarks/V10.md#full-day-stress-test)
+passed on an RTX 5090 and Ryzen 7 9800X3D. **Production release is on hold.**
+[Automatic dispatch](benchmarks/MATRIX.md) met the latency target on all 15
+shape medians and 65 of 75 individual trials under normal scheduling.
+A repeat on one logical CPU passed 70 of 75. The release minimum is 68.
 
 The compiler imports fixed-shape ONNX models and exposes a versioned C interface.
 The Zig API also supports measured device selection, cuBLASLt
@@ -21,6 +24,9 @@ Both paths use the same shape checks, fusion rules and memory planner.
 - [Deployment guide](docs/DEPLOY.md) covers supported ONNX files, resource limits, C ABI v1 and Zig usage.
 - [Qualification guide](docs/QUALIFICATION.md) covers the test matrix, full-day stress test, memory limits and worker restart.
 - [Packaging and rollback](docs/PACKAGING.md) explains archive creation, signing, verification and restoring an earlier build.
+- [Release performance matrix](benchmarks/MATRIX.md) measures CPU and GPU inference, automatic selection and tuned cuBLASLt throughput.
+- [CUDA recovery drills](docs/RECOVERY.md) cover simulated faults, real private-context destruction and process replacement.
+- [GPU runner setup](docs/GPU_CI.md) explains scheduled tests and manual full-day and performance checks on Windows and Linux.
 - [v1.0 development results](benchmarks/V10.md) compare CPU and GPU performance with v0.5 and the CPU fixture built with Jane Street OxCaml.
 - [v0.5 results and raw samples](benchmarks/V05.md) compare v0.4 and OxCaml and verify both backends against ONNX Runtime.
 - [v0.4 results and raw samples](benchmarks/V04.md) compare v0.3, Jane Street OxCaml, OpenBLAS, CPU/GPU selection, replay and FP16 accuracy.

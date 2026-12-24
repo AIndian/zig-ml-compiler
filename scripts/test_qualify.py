@@ -1,4 +1,6 @@
 """Check the matrix evidence rules with synthetic rows and no GPU."""
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import sys
 import unittest
@@ -27,6 +29,37 @@ def fixture(index):
 
 
 class Matrix(unittest.TestCase):
+    def test_dispatch_compares_both_device_choices_to_the_faster_path(self):
+        results = {mode: dict(wall_ns=[ns] * 3) for mode, ns in
+                   (("host", 100), ("cpu", 120), ("auto", 110))}
+        for device, expected in (("cuda", 1.0), ("cpu", 1.2)):
+            row = dict(decision=dict(device=device))
+            self.assertEqual(qualify.dispatch_ratios(row, results), (1.1, expected))
+
+    def test_fast_device_choice_cannot_hide_slow_auto_calls(self):
+        # Each selected CPU ties for fastest in isolation. Even if
+        # all shape medians pass, eight misses out of 75 must block release.
+        runs = []
+        auto = []
+        for rep in range(5):
+            rows = []
+            for case in qualify.common.rotate(qualify.CASES, rep * 5):
+                row = fixture(qualify.CASES.index(case))
+                row.update(gpu="fixture", zig="test")
+                row["results"] = qualify.common.rotate(row["results"], rep)
+                if case[0] == "sweep":
+                    auto.append(next(r for r in row["results"] if r["mode"] == "auto"))
+                rows.append(row)
+            runs.append(dict(round=rep, rows=rows, process_peak_bytes=1024))
+        data = dict(runs=runs, metadata=dict(processes=5, zig="test"))
+        for result in auto[:7]:
+            result["wall_ns"] = [12] * 1000
+        auto[7]["wall_ns"] = [11] * 1000
+        with redirect_stdout(StringIO()):
+            self.assertTrue(qualify.summarize(data))
+            auto[7]["wall_ns"] = [12] * 1000
+            self.assertFalse(qualify.summarize(data))
+
     def test_coverage(self):
         self.assertEqual(len(set(qualify.CASES)), 22)
         for i, case in enumerate(qualify.CASES):

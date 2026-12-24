@@ -1,6 +1,6 @@
 # Running Zig ML graphs on NVIDIA GPUs
 
-[Quick start](../README.md#run-the-same-model-on-nvidia-cuda) · [Code walkthrough](WALKTHROUGH.md) · [Measured results](../benchmarks/V10.md) · [Stress and recovery checks](QUALIFICATION.md)
+[Quick start](../README.md#run-the-same-model-on-nvidia-cuda) · [Code walkthrough](WALKTHROUGH.md) · [Performance matrix](../benchmarks/MATRIX.md) · [Qualification checks](QUALIFICATION.md) · [Context loss](RECOVERY.md)
 
 Use the CPU for the default build. Pass `-Dcuda=true` to expose `ml.cuda` and the GPU commands. Both backends take a verified schedule from `ml.compile`, `ml.compileGraph` or `ml.GraphPlan(capacity).init`. The CUDA preparation step picks algorithms, uploads the parameters and makes a GPU model. Fixed models can also opt into [measured selection](#choosing-a-device).
 
@@ -86,7 +86,7 @@ try runner.init(init.io, &api, &params, &x, &cache, .{});
 try runner.run(&x, &scratch, &y);
 ```
 
-- **Calibration** uses the sample `x` for three warmups and 15 timed pairs in alternating order. It checks finite outputs against the CPU with absolute tolerance `1e-5` plus relative tolerance `1e-4`. CUDA must win on median wall time including transfers. Inspect `runner.decision` for `device`, `reason`, `cpu_ns`, `cuda_ns` and `cache_hit`. The measured times describe calibration.
+- **Calibration** measures consecutive calls to each backend to approximate sustained execution. Three passes reverse the CPU and GPU order each time. Each backend runs six warmups and nine measured calls per pass. That yields 27 samples per backend and costs 45 calls per backend on a cache miss. Each pass checks finite outputs against the CPU with absolute tolerance `1e-5` plus relative tolerance `1e-4`. A mismatch selects CPU without caching the result. CUDA must win on median wall time including transfers. Inspect `runner.decision` for `device`, `reason`, `cpu_ns`, `cuda_ns` and `cache_hit`. The [performance matrix](../benchmarks/MATRIX.md) uses different data for calibration and timing.
 - **Reuse** the initialized runner for subsequent inputs. The caller-owned cache remembers one measured choice per instance. The type fixes the graph and shape. The key checks device ordinal, compute capability, driver, runtime and cuBLASLt versions and both memory limits. A GPU cache hit still prepares weights and a request. Use `cache.clear()` when load, weights or deployment conditions change. No cache is written to disk.
 - **Fallback** is CPU on a cache miss with a null sample, an unavailable GPU, insufficient memory or a failed numerical check. To support a missing CUDA installation, handle `Api.open` errors in the caller and pass `null` instead of `&api`. Inspect `runner.cause` and `runner.diagnostic` for setup failures. GPU execution errors propagate once inference starts.
 - **Memory** is checked again before preparing a GPU runner. `device_limit` bounds the explicit parameter, input, output, scratch and workspace bytes. The check reserves room for the allowed workspace even if the selected algorithm needs less. Leave additional room for driver and library state.

@@ -124,6 +124,15 @@ def stats(values):
                 p99=ordered[math.ceil(.99*len(ordered))-1])
 
 
+def dispatch_ratios(row, results):
+    """Compare the observed auto path and the selected backend in isolation."""
+    cpu = median(results["cpu"]["wall_ns"])
+    host = median(results["host"]["wall_ns"])
+    faster = min(cpu, host)
+    selected = host if row["decision"]["device"] == "cuda" else cpu
+    return median(results["auto"]["wall_ns"]) / faster, selected / faster
+
+
 def summarize(data):
     runs, meta = data["runs"], data["metadata"]
     require(len(runs) == meta["processes"] >= MIN_RUNS, "missing processes")
@@ -139,6 +148,7 @@ def summarize(data):
             calls += 1000 * len(row["results"])
 
     matches = instances = decisions = 0
+    fastest = close = misses_on_close = 0
     rates = []
     print("Pooled wall time per call in microseconds, median/p95/p99, examples per second")
     for case, rows in grouped.items():
@@ -152,8 +162,13 @@ def summarize(data):
             print(" ", mode, *(round(t/1e3, 4) for t in summary.values()), round(case[1]*1e9/mean(values)),
                   "event median us", round(median(event)/1e3, 4) if event else "-")
         if case[0] == "sweep":
-            ratios = [median(r["auto"]["wall_ns"]) /
-                      min(median(r["cpu"]["wall_ns"]), median(r["host"]["wall_ns"])) for r in results]
+            # Only measured auto latency governs release. The standalone
+            # timing helps identify where to investigate a miss.
+            pairs = [dispatch_ratios(row, r) for row, r in zip(rows, results, strict=True)]
+            ratios = [actual for actual, _ in pairs]
+            fastest += sum(choice == 1 for _, choice in pairs)
+            close += sum(choice <= 1.10 for _, choice in pairs)
+            misses_on_close += sum(actual > 1.10 and choice <= 1.10 for actual, choice in pairs)
             matches += median(ratios) <= 1.10
             instances += sum(value <= 1.10 for value in ratios)
             decisions += len(rows)
@@ -164,6 +179,8 @@ def summarize(data):
             rates.append(ratio)
             print("  resident/direct throughput", round(ratio, 4))
     sweep = sum(s[0] == "sweep" for s in CASES)
+    print("Chosen backend in isolation, fastest", fastest, "within 10%", close, "of", decisions,
+          "auto misses despite a choice within 10%", misses_on_close)
     print("Timed calls", calls, "within 10% of faster backend", matches, "/", sweep, "shapes and",
           instances, "/", decisions, "individual decisions")
     print("Peak working set bytes", max(run["process_peak_bytes"] for run in runs),

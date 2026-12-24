@@ -1,6 +1,6 @@
 # Qualifying a Zig ML build
 
-A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [v1.0 development report](../benchmarks/V10.md) records the results so far. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
+A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [workload matrix](../benchmarks/MATRIX.md) covers the latest performance and recovery checks. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
 
 ## Tested configurations
 
@@ -27,6 +27,8 @@ python -B -m unittest discover -s scripts
 zig build stress-bin recovery-bin -Dcuda=true -Doptimize=fast
 python -B scripts/recovery.py recovery.json
 python -B scripts/recovery.py recovery.json --summarize
+python -B scripts/recovery.py context.json --destroy-context
+python -B scripts/recovery.py context.json --summarize --destroy-context
 python -B scripts/soak.py smoke.jsonl --seconds 60 --interval 10
 python -B scripts/soak.py smoke.jsonl --verify
 ```
@@ -66,14 +68,33 @@ Before each group, the worker fills output buffers with NaNs to catch partial wr
 - The [supervisor](../scripts/soak.py) checks the process high-water mark, the largest physical memory footprint reported by the OS. It uses peak working set on Windows and `VmHWM` on Linux. The ceiling is 1 GiB, with at most 64 MiB growth above the warmed peak. Neither metric measures total GPU memory usage.
 - A five-shape cycle taking over 30 seconds fails. The supervisor allows the interval plus 90 seconds for a worker message. The daily log needs 1,440 one-minute checkpoints, increasing counts and the same executable digest at exit. `complete` requires zero outstanding tracked bytes and zero fallbacks. A failed worker or watchdog termination blocks qualification.
 
+## Performance qualification
+
+Start with `zig build qualify -Dcuda=true -Doptimize=fast -- 0 --smoke` to check the device and all 22 cases. This short run uses two warmups and 50 calls per mode. The evidence collector rejects smoke data.
+
+On an idle machine run these commands from a clean commit with a fresh output path. Use the [matrix report](../benchmarks/MATRIX.md) to interpret the results.
+
+```sh
+python -B benchmarks/qualify.py matrix.json --processes 5 --enforce
+python -B benchmarks/qualify.py matrix.json --summarize --enforce
+```
+
+The [collector](../benchmarks/qualify.py) verifies the complete workload and sample counts for each process. Every timing comes from [Zig](../src/qualify.zig). The matrix includes first calls, host and resident requests, queued throughput, automatic dispatch and a direct cuBLASLt control. The largest CPU product receives a single correctness and first-call check per process. The 4,096-square sustained measurements target GPU throughput.
+
+The automatic selector uses separate calibration inputs. Its warm median must be within 10% of the faster eligible host path in at least 90% of held-out trials and at least 90% of shapes by median ratio. The tuned resident path must reach 90% of direct throughput on both large products. `--enforce` exits nonzero on a miss while retaining completed measurements. The summary also reports the standalone speed of the chosen backend. That diagnostic can help distinguish a poor decision from a slow automatic call. Only measured automatic latency counts toward the dispatch requirement. The [December 23 run](../benchmarks/MATRIX.md) passed the shape and throughput checks but fell short by three individual trials. Resolve correctness failures and investigate slowdowns against the previous revision separately.
+
 ## Recovery and rollback
 
-The [recovery worker](../src/recovery.zig) verifies a real CUDA prediction. On a second request its local CUDA function table waits for genuine completion and injects context-loss status 709 only after a successful wait. It checks that the failed request cannot expose its output or be reused, reports a structured diagnostic and exits with code 75. No GPU reset occurs. An actual CUDA error during this drill is a failure.
+Run both [recovery drills](RECOVERY.md). The [recovery worker](../src/recovery.zig) verifies a real CUDA prediction. In default mode it simulates a fault. On a second request its local CUDA function table waits for genuine completion and injects context-loss status 709 only after a successful wait. It checks that the failed request cannot expose its output or be reused, reports a structured diagnostic and exits with code 75. No GPU reset occurs. An actual CUDA error during this drill is a failure.
 
-The [recovery supervisor](../scripts/recovery.py) checks that exact failure and starts a new process with CUDA disabled. It verifies the CPU result, then launches another fresh process to confirm CUDA execution. A real service should isolate the failed worker, disable the suspect backend, validate the replacement, and follow the [rollback procedure](PACKAGING.md#disable-cuda-and-roll-back) if the new version fails. The drill does not establish recovery from a real driver reset.
+With `--destroy-context`, the worker creates a private context, verifies stream ownership, drains the work and destroys that context in a helper thread. It must observe driver error 709 and an actual runtime failure, block output and reuse, and exit with code 76. The desktop's primary context is untouched.
+
+The [recovery supervisor](../scripts/recovery.py) checks the selected failure and starts a new process with CUDA disabled. It verifies the CPU result, then launches another fresh process to confirm CUDA execution. A real service should isolate the failed worker, disable the suspect backend, validate the replacement, and follow the [rollback procedure](PACKAGING.md#disable-cuda-and-roll-back) if the new version fails. The drill does not establish recovery from a real driver reset.
+
+Before deploying, [rehearse a signed rollback](PACKAGING.md#rehearse-a-signed-rollback) on a clean host. Verify both packages against a separately trusted signer policy and confirm that an unauthorized change, even with a rewritten checksum, fails before installation. Keep the prior version's directory intact until the new deployment has passed its application checks.
 
 ## Compatibility and automation
 
 C ABI 1 retains the v0.5 function signatures, status codes and ownership rules in [the public header](../include/zig_ml.h). Breaking changes require a new ABI version. Recreate handles when upgrading or rolling back. The [ONNX subset](DEPLOY.md#supported-files) stays fixed. Zig source callers should pin the tested commit and toolchain. Package format 1 uses the [verification and signing procedure](PACKAGING.md).
 
-[Hosted checks](../.github/workflows/zig.yml) run on pushes and pull requests. They cover CPU execution, CUDA compilation and Python tests. The [nightly CUDA workflow](../.github/workflows/gpu.yml) is opt-in. It requires a trusted self-hosted Windows x64 runner labeled `zigml-cuda` with Zig, Python, CUDA and Compute Sanitizer on PATH. Restrict it to trusted code, review access to the default branch and enable the repository variable `ENABLE_GPU_CI=true` only after provisioning. Scheduled and manual runs target main and execute a one-minute smoke test and the recovery drill. Run the separate full-day test for each release candidate.
+[Hosted checks](../.github/workflows/zig.yml) run on pushes and pull requests. They cover CPU execution, CUDA compilation and Python tests. The [nightly CUDA workflow](../.github/workflows/gpu.yml) has separate opt-ins for trusted Windows and Linux x64 GPU runners. Follow [the runner guide](GPU_CI.md) to provision each environment, enable scheduled smoke and recovery checks and collect evidence. For release candidates, select both `full_day` and `performance` on an isolated machine. The matrix runs after the worker exits.

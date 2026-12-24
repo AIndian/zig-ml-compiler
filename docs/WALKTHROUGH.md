@@ -197,10 +197,13 @@ The [extended queue benchmark](../benchmarks/compare_cuda.py) runs 1,000 groups 
 | --- | --- |
 | [src/stress.zig](../src/stress.zig) | `Fixture` builds known inputs and exact integer answers. `Case` owns a plan and two CUDA requests. `Run` cycles through five shapes, validates every result and emits progress. `Memory` wraps CUDA allocation calls to catch leaks. |
 | [scripts/soak.py](../scripts/soak.py) | Launches the worker, bounds memory growth and records progress. Its verifier rejects incomplete runs. [test_soak.py](../scripts/test_soak.py) checks that corrupt evidence fails. |
-| [src/recovery.zig](../src/recovery.zig) | Simulates CUDA context loss locally. It checks that a failed request cannot return output or accept another input. |
-| [scripts/recovery.py](../scripts/recovery.py) | Starts fresh CPU and CUDA processes and checks their results, exit codes and diagnostics. |
+| [src/recovery.zig](../src/recovery.zig) | Injects a synchronization fault or destroys a private CUDA context. Both paths check that failed requests block output and reuse. |
+| [scripts/recovery.py](../scripts/recovery.py) | Starts fresh CPU and CUDA processes and checks results, exit codes and diagnostics. [test_recovery.py](../scripts/test_recovery.py) rejects incomplete restart and destruction evidence. |
 | [scripts/package.py](../scripts/package.py) | Checks the installed library and builds a ZIP with a manifest. [test_package.py](../scripts/test_package.py) checks archive consistency, tamper detection and signing requirements. |
-| [.github/workflows/gpu.yml](../.github/workflows/gpu.yml) | Defines a nightly smoke test and recovery drill for a trusted, opt-in Windows GPU runner. |
+| [scripts/rollback.py](../scripts/rollback.py) | Checks signed packages before running the new version, an isolated CPU worker and the previous installation. [test_rollback.py](../scripts/test_rollback.py) checks policy and failure cases. |
+| [src/qualify.zig](../src/qualify.zig) | Builds 22 workloads, computes expected results, times each execution path and records device selection, workspace usage and tuning decisions. |
+| [benchmarks/qualify.py](../benchmarks/qualify.py) | Launches fresh processes and verifies sample counts, comparison order and performance targets. [test_qualify.py](../scripts/test_qualify.py) checks the data requirements. |
+| [.github/workflows/gpu.yml](../.github/workflows/gpu.yml) | Runs nightly smoke tests, recovery, manual endurance and optional performance checks on [trusted GPU runners](GPU_CI.md). [.github/actionlint.yaml](../.github/actionlint.yaml) declares the custom label for workflow validation. |
 | [Qualification guide](QUALIFICATION.md) and [v1.0 development report](../benchmarks/V10.md) | Explain the test procedure, measured results and remaining release requirements. |
 | [Packaging guide](PACKAGING.md) and [notices](NOTICES.md) | Cover verification, rollback and the dependencies included in each archive. |
 
@@ -262,6 +265,8 @@ These terms cover the graph implementation and proposed work. The CPU path is al
 | Soak test, checkpoint, watchdog | A soak test repeats work for an extended period. A checkpoint records progress. A watchdog stops a worker that fails to respond in time. |
 | Pinned buffer, high-water mark | A pinned buffer remains in physical memory during transfers. A high-water mark is the highest memory use recorded so far. |
 | Context, worker, supervisor | A CUDA context holds state for GPU work. A worker is the process doing inference. A supervisor starts and checks workers. |
+| Calibration, held-out input, direct control | Calibration measures candidate paths during model setup. A held-out input stays outside those trials. A direct control calls the same GPU library operation without the graph dispatcher. |
+| Private context, process replacement | A private context owns GPU resources belonging to one worker. Replacing the process starts a clean worker with new handles. |
 | Manifest, checksum, signature | A manifest lists the packaged files. A checksum identifies their contents. A signature lets a verifier with a trusted key confirm the signer approved the checksum. |
 | ROCm, Vulkan compute | AMD's GPU computing platform and a cross-vendor API that can run parallel computations. Both are possible later targets. |
 | Dynamic batch, convolution, attention, quantization | A variable number of inputs, a sliding weighted filter, a method for combining information according to relevance, and the use of a smaller set of numeric values to represent model data. |
