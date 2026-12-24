@@ -9,6 +9,11 @@ on:
         type: boolean
         required: true
         default: false
+      performance:
+        description: Run and enforce the 22-workload matrix after the stress and recovery checks
+        type: boolean
+        required: true
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -116,6 +121,24 @@ jobs:
           check("context.json", "checkout_revision", "recovery")
           print((root / "summary.json").read_text(encoding="utf-8"))
           PYTHON
+      - name: Measure performance on the idle worker
+        if: inputs.performance
+        run: ${{ env.PY }} -B benchmarks/qualify.py ${{ env.EVIDENCE }}/matrix.json
+      - name: Verify the matrix and enforce the performance targets
+        if: inputs.performance
+        shell: bash
+        run: |
+          set -eo pipefail
+          ${{ env.PY }} -B - <<'PYTHON'
+          import json, os, sys
+          from pathlib import Path
+
+          root = Path(os.environ["EVIDENCE"])
+          data = json.loads((root / "matrix.json").read_bytes())
+          if data["metadata"]["revision"] != os.environ["GITHUB_SHA"]:
+              sys.exit("Wrong checkout in matrix.json")
+          PYTHON
+          ${{ env.PY }} -B benchmarks/qualify.py "${EVIDENCE}/matrix.json" --summarize --enforce | tee "${EVIDENCE}/performance.txt"
       - name: Preserve available diagnostics
         if: always() && steps.checkout.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

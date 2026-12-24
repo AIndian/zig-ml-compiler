@@ -111,33 +111,38 @@ pub fn Auto(comptime Model: type) type {
             const output = try alloc.create(Output);
             defer alloc.destroy(output);
 
-            const rounds = 15;
-            const warmups = 3;
-            var cpu_ns: [rounds]u64 = undefined;
-            var gpu_ns: [rounds]u64 = undefined;
-            for (0..warmups + rounds) |i| {
+            // Production reuses the same backend. Alternating every call can
+            // evict CPU weights and includes GPU wake-up costs on each trial.
+            // Warm each block independently and reverse the order each pass.
+            const blocks = 3;
+            const per_block = 9;
+            const warmups = 6;
+            var cpu_ns: [blocks * per_block]u64 = undefined;
+            var gpu_ns: [blocks * per_block]u64 = undefined;
+            for (0..blocks) |block| {
                 for (0..2) |j| {
-                    const cpu = (i + j) % 2 == 0;
-                    const start = clock.now(io);
-                    if (cpu) {
-                        std.mem.doNotOptimizeAway(sample);
-                        Model.run(sample, self.params, scratch, expected);
-                        std.mem.doNotOptimizeAway(expected);
-                    } else try self.request.?.run(sample, output);
-                    const ns: u64 = @intCast(start.durationTo(clock.now(io)).toNanoseconds());
-                    if (i >= warmups) {
-                        if (cpu) cpu_ns[i - warmups] = ns else gpu_ns[i - warmups] = ns;
+                    const use_cpu = (block + j) % 2 == 0;
+                    const timings = if (use_cpu) &cpu_ns else &gpu_ns;
+                    for (0..warmups + per_block) |i| {
+                        const start = clock.now(io);
+                        if (use_cpu) {
+                            std.mem.doNotOptimizeAway(sample);
+                            Model.run(sample, self.params, scratch, expected);
+                            std.mem.doNotOptimizeAway(expected);
+                        } else try self.request.?.run(sample, output);
+                        const ns: u64 = @intCast(start.durationTo(clock.now(io)).toNanoseconds());
+                        if (i >= warmups) timings[block * per_block + i - warmups] = ns;
                     }
                 }
-            }
-            for (expected, output) |a, b| {
-                if (!std.math.isFinite(a) or !std.math.isFinite(b) or @abs(a - b) > 1e-5 + 1e-4 * @abs(a))
-                    return .{ .reason = .invalid_output };
+                for (expected, output) |a, b| {
+                    if (!std.math.isFinite(a) or !std.math.isFinite(b) or @abs(a - b) > 1e-5 + 1e-4 * @abs(a))
+                        return .{ .reason = .invalid_output };
+                }
             }
             std.mem.sort(u64, &cpu_ns, {}, std.sort.asc(u64));
             std.mem.sort(u64, &gpu_ns, {}, std.sort.asc(u64));
-            const cpu = cpu_ns[rounds / 2];
-            const gpu = gpu_ns[rounds / 2];
+            const cpu = cpu_ns[cpu_ns.len / 2];
+            const gpu = gpu_ns[gpu_ns.len / 2];
             return .{ .device = if (gpu < cpu) .cuda else .cpu, .reason = .measured, .cpu_ns = cpu, .cuda_ns = gpu };
         }
 

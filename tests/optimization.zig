@@ -14,6 +14,43 @@ const x = [_]f32{ 1, 2, -2, 1 };
 const params = [_]f32{ 1, -1, 1, 0, 1, 2, 1, 0, -1, 2, -1, 1, 0.5 };
 const answer = [_]f32{ 7.5, -2.5 };
 
+test "calibration rejects a bad intermediate block before it can be hidden by later predictions" {
+    const Fault = struct {
+        threadlocal var original: *const cuda.Api = undefined;
+        threadlocal var downloads: usize = 0;
+        fn copy(dst: ?*anyopaque, src: ?*const anyopaque, bytes: usize, kind: c_int, stream: ?*anyopaque) callconv(.c) c_int {
+            const rc = original.cudaMemcpyAsync(dst, src, bytes, kind, stream);
+            if (rc != 0 or kind != 2) return rc;
+            downloads += 1;
+            if (downloads == 15) {
+                const sync = original.cudaStreamSynchronize(stream);
+                if (sync != 0) return sync;
+                const value: *f32 = @ptrCast(@alignCast(dst.?));
+                value.* = std.math.nan(f32);
+            }
+            return 0;
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    var local = api;
+    Fault.original = &api;
+    Fault.downloads = 0;
+    local.cudaMemcpyAsync = Fault.copy;
+    const Auto = cuda.Auto(Model);
+    var cache: Auto.Cache = .{};
+    var runner: Auto = .{};
+    defer runner.deinit();
+    try runner.init(std.testing.io, &local, &params, &x, &cache, .{});
+    try expect(Fault.downloads == 15);
+    try expect(runner.decision.reason == .invalid_output and runner.decision.device == .cpu);
+    try expect(cache.key == null and runner.request == null);
+    var scratch: [Model.scratch_len]f32 = undefined;
+    var y: [2]f32 = undefined;
+    try runner.run(&x, &scratch, &y);
+    try same(f32, &answer, &y);
+}
+
 test "automatic selection caches measurements, invalidates changes and falls back safely" {
     var api = try cuda.Api.open();
     defer api.close();

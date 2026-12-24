@@ -1,0 +1,40 @@
+{
+  "target": "linux-x86_64",
+  "backend": "cpu",
+  "candidate": {
+    "version": "1.0.0-dev",
+    "abi": 1,
+    "zig": "0.17.1",
+    "archive_sha256": "ece4c4c13e37c422373be8047872a228bc463221c1bbe4b036c4f7ec33258e63",
+    "library_sha256": "71490a5a2b65a4caa99524d78f388b1a0bcffdbcfb68154dec830264e0f2fe02",
+    "demo_sha256": "17bd2ac7f8e51b120822be2dac18fac018e907a908c33132e37bb185a6bb9c32"
+  },
+  "previous": {
+    "version": "0.5.0-dev",
+    "abi": 1,
+    "zig": "0.17.1",
+    "archive_sha256": "24ac0b642cd174ec9b1b7d8e2b65048079891b988a27e6f3d918827ad8da6190",
+    "library_sha256": "e98bee20471c77a1b8905090b64f523481f6e00977928b65bc6f804153c7e3ee",
+    "demo_sha256": "17bd2ac7f8e51b120822be2dac18fac018e907a908c33132e37bb185a6bb9c32"
+  },
+  "policy_sha256": "695c8688bede0580e33a9fc59de93b6932050838dd96cdf598fa8cfdc2acef06",
+  "identity_sha256": "f1bf310d1e4271f5aa8a7cb5b8d556bb147dc2d20fc43c7ee33e8809c861812d",
+  "tamper_rejected": true,
+  "candidate_checks": [
+    "c_cpu",
+    "zig_cpu"
+  ],
+  "disabled_checks": [
+    "cuda_unavailable",
+    "c_cpu",
+    "zig_cpu"
+  ],
+  "restored_checks": [
+    "c_cpu",
+    "zig_cpu"
+  ],
+  "passed": true,
+  "signing": "disposable_test_only",
+  "baseline_revision": "f8a96193275defd3ad80e2929d0c0731002b87cb",
+  "candidate_revision": "810b7846bce3cec5cb486b8400a25da93aaadddb"
+}
