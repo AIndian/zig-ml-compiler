@@ -1,5 +1,7 @@
 # v1.0 release qualification
 
+> This report uses the December 23 threshold of 68/75. The [December 24 results](LATENCY.md) use the current requirement of 70/75 with normal scheduling verified for each worker.
+
 December 23, 2026 · [Initial implementation](https://github.com/AIndian/zig-ml-compiler/tree/810b784) · [Revised calibration](https://github.com/AIndian/zig-ml-compiler/tree/80f8a17) · [Qualification guide](../docs/QUALIFICATION.md) · [Earlier stress and performance report](V10.md)
 
 **Release on hold.** The [revised build](v1.0-matrix.json) met the latency target for all 15 shape medians. It passed 65 of 75 individual trials, three short of the 68 needed. Both large GPU products exceeded the 90% throughput target. A [repeat on one logical CPU](v1.0-matrix-pinned.json) passed 70/75 trials. A [separate diagnostic](v1.0-matrix-balanced.json) varied the measurement order and passed 74/75.

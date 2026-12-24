@@ -1,6 +1,6 @@
 # Qualifying a Zig ML build
 
-A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [workload matrix](../benchmarks/MATRIX.md) covers the latest performance and recovery checks. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
+A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [normal scheduling report](../benchmarks/LATENCY.md) covers the latest latency trials. The [earlier matrix](../benchmarks/MATRIX.md) describes the diagnostic runs. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
 
 ## Tested configurations
 
@@ -72,16 +72,22 @@ Before each group, the worker fills output buffers with NaNs to catch partial wr
 
 Start with `zig build qualify -Dcuda=true -Doptimize=fast -- 0 --smoke` to check the device and all 22 cases. This short run uses two warmups and 50 calls per mode. The evidence collector rejects smoke data.
 
-On an idle machine run these commands from a clean commit with a fresh output path. Use the [matrix report](../benchmarks/MATRIX.md) to interpret the results.
+On an idle machine run these commands from a clean commit with a fresh output path. Use the [latency report](../benchmarks/LATENCY.md) to interpret the results.
 
 ```sh
-python -B benchmarks/qualify.py matrix.json --processes 5 --enforce
-python -B benchmarks/qualify.py matrix.json --summarize --enforce
+python -B benchmarks/qualify.py matrix.json --processes 5 --release
+python -B benchmarks/qualify.py matrix.json --summarize --release
 ```
 
 The [collector](../benchmarks/qualify.py) verifies the complete workload and sample counts for each process. Every timing comes from [Zig](../src/qualify.zig). The matrix includes first calls, host and resident requests, queued throughput, automatic dispatch and a direct cuBLASLt control. The largest CPU product receives a single correctness and first-call check per process. The 4,096-square sustained measurements target GPU throughput.
 
-The automatic selector uses separate calibration inputs. Its warm median must be within 10% of the faster eligible host path in at least 90% of held-out trials and at least 90% of shapes by median ratio. The tuned resident path must reach 90% of direct throughput on both large products. `--enforce` exits nonzero on a miss while retaining completed measurements. The summary also reports the standalone speed of the chosen backend. That diagnostic can help distinguish a poor decision from a slow automatic call. Only measured automatic latency counts toward the dispatch requirement. The [December 23 run](../benchmarks/MATRIX.md) passed the shape and throughput checks but fell short by three individual trials. Resolve correctness failures and investigate slowdowns against the previous revision separately.
+The selector calibrates on separate inputs. For each shape and process, divide the automatic median by the lower of the CPU and host-to-host GPU medians. A ratio at or below 1.10 passes. The `--release` option requires all the following conditions.
+
+- At least **70 of 75** individual trials must pass across five processes. With more processes the required fraction remains 14/15. At least 14 of the 15 shapes must pass by median ratio.
+- Resident throughput must reach 90% of tuned direct cuBLASLt on each of the two large products.
+- Every worker must use the standard timing protocol and normal scheduling. At launch the collector reads the worker’s CPU affinity and priority. Windows needs a process mask matching the system mask and the normal priority class. Linux needs access to all online logical CPUs, the default scheduling policy and nice value zero. A restricted CPU set or missing record prevents qualification. The collector never changes these settings.
+
+The collector saves complete measurements before returning nonzero on a miss. The standalone speed of the chosen backend helps diagnose selection errors. Only actual automatic latency counts. The historical `--enforce` option retains the earlier 90% individual threshold for replaying [older evidence](../benchmarks/MATRIX.md). Older records without scheduling data cannot satisfy `--release`.
 
 ### Investigating timing order
 

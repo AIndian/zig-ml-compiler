@@ -2,11 +2,12 @@
 
 A Zig compiler for dense neural networks on CPUs and NVIDIA GPUs. The v1.0
 development build tests 22 workloads, exercises private CUDA context loss,
-and verifies signed packages during rollback. The [full-day run](benchmarks/V10.md#full-day-stress-test)
-passed on an RTX 5090 and Ryzen 7 9800X3D. **Production release is on hold.**
-[Automatic dispatch](benchmarks/MATRIX.md) met the latency target on all 15
-shape medians and 65 of 75 individual trials under normal scheduling.
-A repeat on one logical CPU passed 70 of 75. The release minimum is 68.
+and verifies signed packages during rollback. On a Ryzen 7 9800X3D and
+RTX 5090, [automatic dispatch](benchmarks/LATENCY.md) passed **70/75,
+69/75 and 74/75** latency trials under normal scheduling. Two of three runs
+met the 70/75 requirement. All three met both GPU throughput targets.
+**Production release is on hold.** The [full-day run](benchmarks/V10.md#full-day-stress-test)
+covered an earlier build.
 
 The compiler imports fixed-shape ONNX models and exposes a versioned C interface.
 The Zig API also supports measured device selection, cuBLASLt
@@ -24,6 +25,7 @@ Both paths use the same shape checks, fusion rules and memory planner.
 - [Deployment guide](docs/DEPLOY.md) covers supported ONNX files, resource limits, C ABI v1 and Zig usage.
 - [Qualification guide](docs/QUALIFICATION.md) covers the test matrix, full-day stress test, memory limits and worker restart.
 - [Packaging and rollback](docs/PACKAGING.md) explains archive creation, signing, verification and restoring an earlier build.
+- [Normal scheduling results](benchmarks/LATENCY.md) compare small CPU batches and CUDA host transfers against the 70/75 target.
 - [Release performance matrix](benchmarks/MATRIX.md) measures CPU and GPU inference, automatic selection and tuned cuBLASLt throughput.
 - [CUDA recovery drills](docs/RECOVERY.md) cover simulated faults, real private-context destruction and process replacement.
 - [GPU runner setup](docs/GPU_CI.md) explains scheduled tests and manual full-day and performance checks on Windows and Linux.
@@ -187,8 +189,9 @@ Those figures exclude upload, capture and download.
 - [CPU dispatch](src/backend.zig) specializes fixed plans or walks a prepared
   plan at runtime. Parameters follow declaration order, including unused
   nodes. Outputs are concatenated in the requested order.
-- [CPU execution](src/cpu.zig) reuses two vectors of weights across
-  four or eight rows and finishes partial tiles with vector and scalar loops.
+- [CPU execution](src/cpu.zig) reuses weights across rows. Small batches
+  process several vectors of columns at once. A final loop handles any
+  remaining vector and scalar columns.
   Each kernel stores its result after applying the fused operations.
   CPU inference requires no heap allocation.
 
