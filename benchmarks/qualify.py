@@ -85,6 +85,13 @@ def validate_case(row, case, rep, balanced=False):
                     and ((type(staged) is int and staged > 0) if eligible else staged is None)
                     and d["cuda_ns"] == (min(direct, staged) if eligible else direct),
                     "inconsistent CUDA transfer calibration")
+            fields = ("cpu_samples", "direct_samples", "staged_samples")
+            if any(key in d for key in fields):
+                for key in fields:
+                    count = d.get(key)
+                    disabled = key == "staged_samples" and not eligible
+                    require(type(count) is int and (count == 0 if disabled else 27 <= count <= 1023),
+                            "invalid calibration sample count")
     if kind == "large":
         t = row["tuning"]
         times = t["median_ns"][:t["count"]]

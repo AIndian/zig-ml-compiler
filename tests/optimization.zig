@@ -117,6 +117,27 @@ fn cachedCuda(api: *const cuda.Api) !cuda.Auto(Model).Cache {
     return cache;
 }
 
+test "confirmation is bounded, optional, and part of the decision cache key" {
+    var api = try cuda.Api.open();
+    defer api.close();
+    const Auto = cuda.Auto(Model);
+    var cache: Auto.Cache = .{};
+    var runner: Auto = .{};
+    defer runner.deinit();
+    try runner.init(std.testing.io, &api, &params, &x, &cache, .{ .confirmation_ns = 0 });
+    const pilot = runner.decision;
+    try expect(pilot.cpu_samples == 27 and pilot.direct_samples == 27 and pilot.staged_samples == 27);
+    runner.deinit();
+    try runner.init(std.testing.io, &api, &params, null, &cache, .{});
+    try expect(!runner.decision.cache_hit and cache.key == null);
+    runner.deinit();
+    try runner.init(std.testing.io, &api, &params, &x, &cache, .{ .pinned_limit = 0 });
+    const measured = runner.decision;
+    try expect(measured.cpu_samples >= 27 and measured.cpu_samples <= 1023);
+    try expect(measured.direct_samples >= 27 and measured.direct_samples <= 1023);
+    try expect(measured.staged_samples == 0);
+}
+
 test "cache hits avoid pinning for faster direct transfers and ties" {
     const Fault = struct {
         fn unexpected(_: *?*anyopaque, _: usize) callconv(.c) c_int {
@@ -232,8 +253,8 @@ test "staging is reused, hides failed CUDA output and is freed after a failed re
             if (rc == 0) frees += 1;
             return rc;
         }
-        fn failAfterCompletion(event: Handle) callconv(.c) c_int {
-            const rc = original.cudaEventSynchronize(event);
+        fn failAfterCompletion(stream: Handle) callconv(.c) c_int {
+            const rc = original.cudaStreamSynchronize(stream);
             return if (rc == 0) 709 else rc;
         }
     };
@@ -260,7 +281,7 @@ test "staging is reused, hides failed CUDA output and is freed after a failed re
     try same(f32, &.{ -2.5, 7.5 }, &y);
     // The download succeeds internally, but the caller must see no change
     // if the completion check fails or the failed request is submitted again.
-    local.cudaEventSynchronize = Probe.failAfterCompletion;
+    local.cudaStreamSynchronize = Probe.failAfterCompletion;
     y = @splat(-100);
     try std.testing.expectError(error.CudaRuntimeFailure, runner.run(&x, &scratch, &y));
     try same(f32, &.{ -100, -100 }, &y);
@@ -268,6 +289,37 @@ test "staging is reused, hides failed CUDA output and is freed after a failed re
     try same(f32, &.{ -100, -100 }, &y);
     runner.deinit();
     try expect(Probe.allocations == 1 and Probe.frees == 1);
+}
+
+test "synchronous requests skip event recording and cannot return an old timing" {
+    const Probe = struct {
+        fn unexpectedEvent(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+            return 709;
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    var d: cuda.Diagnostic = .{};
+    var model = try cuda.prepare(&api, Model.plan, &params, .{}, &d);
+    defer model.deinit();
+    var req = try model.request(&d);
+    defer req.deinit();
+    var y: [2]f32 = undefined;
+    try req.run(&x, &y);
+    _ = try req.elapsedNs();
+    const record = api.cudaEventRecord;
+    api.cudaEventRecord = Probe.unexpectedEvent;
+    try std.testing.expectError(error.BufferSizeMismatch, req.runSync(x[0..2], &y));
+    try req.runSync(&.{ -2, 1, 1, 2 }, &y);
+    try same(f32, &.{ -2.5, 7.5 }, &y);
+    try std.testing.expectError(error.NotCompleted, req.elapsedNs());
+    api.cudaEventRecord = record;
+    try req.begin();
+    try std.testing.expectError(error.RequestBusy, req.runSync(&x, &y));
+    try req.enqueueHost(&x, &y);
+    try req.finish();
+    _ = try req.elapsedNs();
+    try same(f32, &answer, &y);
 }
 
 test "bounded algorithm measurements honor a zero budget and preserve both layers" {

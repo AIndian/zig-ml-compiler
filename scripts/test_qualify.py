@@ -35,9 +35,11 @@ class Matrix(unittest.TestCase):
             row = fixture(index)
             d = row["decision"]
             d.update(pinned_bytes=1024 if index == 2 else 0,
-                     direct_ns=3 if index == 2 else 2, staged_ns=2 if index == 2 else None)
+                     direct_ns=3 if index == 2 else 2, staged_ns=2 if index == 2 else None,
+                     cpu_samples=27, direct_samples=1023, staged_samples=93 if index == 2 else 0)
             qualify.validate_case(row, case, 0)
-            for invalid in (dict(pinned_bytes=7), dict(cuda_ns=4), dict(staged_ns=0)):
+            for invalid in (dict(pinned_bytes=7), dict(cuda_ns=4), dict(staged_ns=0),
+                            dict(cpu_samples=26), dict(direct_samples=1024), dict(staged_samples=1)):
                 with self.assertRaises(ValueError):
                     qualify.validate_case(row | dict(decision=d | invalid), case, 0)
 

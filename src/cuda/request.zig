@@ -134,6 +134,21 @@ pub fn Request(comptime Model: type) type {
             try self.finish();
         }
 
+        /// Synchronous inference when the caller needs no CUDA event timing.
+        /// The stream wait covers both copies. Invalidate any earlier timing.
+        pub fn runSync(self: *Self, input: []const f32, output: []f32) !void {
+            try self.ready();
+            if (input.len != self.model.plan.input_len or output.len != self.model.plan.output_len)
+                return error.BufferSizeMismatch;
+            self.diagnostic.* = .{ .device = self.model.info.device, .operation = "runSync" };
+            self.state = .recording;
+            try self.enqueueHost(input, output); // drains on submission failure
+            errdefer self.abort();
+            self.diagnostic.operation = "cudaStreamSynchronize";
+            try self.diagnostic.runtime(self.api.cudaStreamSynchronize(self.stream));
+            self.state = .idle;
+        }
+
         /// Host slices must remain valid and unmodified until finish().
         pub fn enqueueHost(self: *Self, input: []const f32, output: []f32) !void {
             if (self.state != .recording) return error.NotRecording;

@@ -12,6 +12,9 @@ pub const Options = struct {
     device_limit: usize = std.math.maxInt(usize),
     /// Maximum page-locked host bytes for both transfers. Zero disables staging.
     pinned_limit: usize = 1024 * 1024,
+    /// Additional wall-clock budget per competitive path, checked between
+    /// predictions. Zero keeps just the three initial passes.
+    confirmation_ns: u64 = 20 * std.time.ns_per_ms,
 };
 
 pub const Decision = struct {
@@ -22,6 +25,9 @@ pub const Decision = struct {
     cuda_ns: u64 = 0,
     direct_ns: u64 = 0,
     staged_ns: ?u64 = null,
+    cpu_samples: usize = 0,
+    direct_samples: usize = 0,
+    staged_samples: usize = 0,
     /// Host bytes used to measure the CUDA candidate, even if CPU won.
     pinned_bytes: usize = 0,
 
@@ -40,6 +46,7 @@ pub fn Auto(comptime Model: type) type {
         const Output = [Model.output_len]f32;
         const Scratch = [Model.scratch_len]f32;
         const Staging = struct { input: Input, output: Output };
+        const Path = enum { cpu, direct, pinned };
         const Key = struct { info: ctx.Info, options: Options };
         pub const Cache = struct {
             pub const compiled_model = Model;
@@ -116,7 +123,7 @@ pub fn Auto(comptime Model: type) type {
                 self.decision.cache_hit = true;
                 return;
             }
-            self.decision = try self.calibrate(io, sample.?);
+            self.decision = try self.calibrate(io, sample.?, options.confirmation_ns);
             if (self.decision.reason == .measured and self.staging != null)
                 self.decision.pinned_bytes = @sizeOf(Staging);
             if (self.decision.device == .cpu) {
@@ -136,7 +143,19 @@ pub fn Auto(comptime Model: type) type {
             return true;
         }
 
-        fn calibrate(self: *Self, io: std.Io, sample: *const Input) !Decision {
+        inline fn predict(self: *Self, path: Path, sample: *const Input, scratch: *Scratch, expected: *Output, output: *Output, staged: ?*Output) !void {
+            switch (path) {
+                .cpu => {
+                    std.mem.doNotOptimizeAway(sample);
+                    Model.run(sample, self.params, scratch, expected);
+                    std.mem.doNotOptimizeAway(expected);
+                },
+                .direct => try self.request.?.runSync(sample, output),
+                .pinned => try self.runCuda(sample, staged.?),
+            }
+        }
+
+        fn calibrate(self: *Self, io: std.Io, sample: *const Input, budget: u64) !Decision {
             const alloc = std.heap.page_allocator;
             const scratch = try alloc.create(Scratch);
             defer alloc.destroy(scratch);
@@ -154,7 +173,6 @@ pub fn Auto(comptime Model: type) type {
             const blocks = 3;
             const per_block = 9;
             const warmups = 6;
-            const Path = enum { cpu, direct, pinned };
             const paths: []const Path = if (staged != null) &.{ .cpu, .pinned, .direct } else &.{ .cpu, .direct };
             var timings: [3][blocks * per_block]u64 = undefined;
             for (0..blocks) |block| {
@@ -162,15 +180,7 @@ pub fn Auto(comptime Model: type) type {
                     const path = paths[(block + j) % paths.len];
                     for (0..warmups + per_block) |i| {
                         const start = clock.now(io);
-                        switch (path) {
-                            .cpu => {
-                                std.mem.doNotOptimizeAway(sample);
-                                Model.run(sample, self.params, scratch, expected);
-                                std.mem.doNotOptimizeAway(expected);
-                            },
-                            .direct => try self.request.?.run(sample, output),
-                            .pinned => try self.runCuda(sample, staged.?),
-                        }
+                        try self.predict(path, sample, scratch, expected, output, staged);
                         const ns: u64 = @intCast(start.durationTo(clock.now(io)).toNanoseconds());
                         if (i >= warmups) timings[@backingInt(path)][block * per_block + i - warmups] = ns;
                     }
@@ -178,11 +188,44 @@ pub fn Auto(comptime Model: type) type {
                 if (!valid(expected, output) or (staged != null and !valid(expected, staged.?)))
                     return .{ .reason = .invalid_output };
             }
-            for (timings[0..paths.len]) |*values| std.mem.sort(u64, values, {}, std.sort.asc(u64));
-            const middle = blocks * per_block / 2;
-            const cpu = timings[@backingInt(Path.cpu)][middle];
-            const direct = timings[@backingInt(Path.direct)][middle];
-            const pinned = if (staged != null) timings[@backingInt(Path.pinned)][middle] else null;
+            // A short burst can misrank sustained CPU execution and CUDA
+            // transfers. Recheck contenders in contiguous blocks. Include
+            // every timed sample from both phases in the selection median.
+            const initial = blocks * per_block;
+            var medians: [3]u64 = @splat(std.math.maxInt(u64));
+            var counts: [3]usize = @splat(0);
+            for (timings[0..paths.len], 0..) |*values, i| {
+                std.mem.sort(u64, values, {}, std.sort.asc(u64));
+                medians[i] = values[initial / 2];
+                counts[i] = initial;
+            }
+            const cutoff = std.mem.min(u64, &medians) *| 3;
+            var contenders: usize = 0;
+            for (medians[0..paths.len]) |ns| contenders += @intFromBool(ns <= cutoff);
+            if (contenders > 1 and budget > 0) {
+                var series: [1023]u64 = undefined;
+                for (paths) |path| {
+                    const i = @backingInt(path);
+                    if (medians[i] > cutoff or medians[i] > budget / initial) continue;
+                    @memcpy(series[0..initial], &timings[i]);
+                    const start = clock.now(io);
+                    while (counts[i] < series.len) {
+                        const before = clock.now(io);
+                        try self.predict(path, sample, scratch, expected, output, staged);
+                        const end = clock.now(io);
+                        series[counts[i]] = @intCast(before.durationTo(end).toNanoseconds());
+                        counts[i] += 1;
+                        if (start.durationTo(end).toNanoseconds() >= budget) break;
+                    }
+                    std.mem.sort(u64, series[0..counts[i]], {}, std.sort.asc(u64));
+                    medians[i] = series[counts[i] / 2];
+                }
+                if (!valid(expected, output) or (staged != null and !valid(expected, staged.?)))
+                    return .{ .reason = .invalid_output };
+            }
+            const cpu = medians[@backingInt(Path.cpu)];
+            const direct = medians[@backingInt(Path.direct)];
+            const pinned = if (staged != null) medians[@backingInt(Path.pinned)] else null;
             const gpu = @min(direct, pinned orelse direct);
             return .{
                 .device = if (gpu < cpu) .cuda else .cpu,
@@ -191,6 +234,9 @@ pub fn Auto(comptime Model: type) type {
                 .cuda_ns = gpu,
                 .direct_ns = direct,
                 .staged_ns = pinned,
+                .cpu_samples = counts[@backingInt(Path.cpu)],
+                .direct_samples = counts[@backingInt(Path.direct)],
+                .staged_samples = counts[@backingInt(Path.pinned)],
             };
         }
 
@@ -200,9 +246,9 @@ pub fn Auto(comptime Model: type) type {
             const request = &self.request.?;
             if (self.staging) |buffers| {
                 @memcpy(&buffers.input, input);
-                try request.run(&buffers.input, &buffers.output);
+                try request.runSync(&buffers.input, &buffers.output);
                 @memcpy(output, &buffers.output);
-            } else try request.run(input, output);
+            } else try request.runSync(input, output);
         }
 
         pub fn run(self: *Self, input: *const Input, scratch: *Scratch, output: *Output) !void {
