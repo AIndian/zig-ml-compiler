@@ -74,6 +74,10 @@ def validate_case(row, case, rep, balanced=False):
                 and min(d["cuda_ns"], d["cpu_ns"], row["calibration_ns"]) > 0
                 and d["device"] == ("cuda" if d["cuda_ns"] < d["cpu_ns"] else "cpu"),
                 "missing or inconsistent automatic selection")
+        if "cpu_packed_bytes" in d:
+            packed = d["cpu_packed_bytes"]
+            require(type(packed) is int and packed in (0, 4 * k * n) and packed <= 1 << 20,
+                    "invalid packed CPU weight size")
         # Older snapshots recorded only the winning GPU time. Check both
         # routes when the runner reports independent transfer measurements.
         fields = ("cpu_samples", "direct_samples", "staged_samples")

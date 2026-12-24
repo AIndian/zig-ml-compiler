@@ -29,6 +29,19 @@ def fixture(index):
 
 
 class Matrix(unittest.TestCase):
+    def test_cpu_pack_limit_excludes_bias_and_input(self):
+        for index in (3, 7, 16):
+            case = qualify.CASES[index]
+            _, _, k, n = case
+            row = fixture(index)
+            size = 4 * k * n
+            row["decision"]["cpu_packed_bytes"] = size if size <= 1 << 20 else 0
+            qualify.validate_case(row, case, 0)
+            for invalid in (False, -1, size + 4, 1 << 24):
+                row["decision"]["cpu_packed_bytes"] = invalid
+                with self.assertRaisesRegex(ValueError, "packed CPU"):
+                    qualify.validate_case(row, case, 0)
+
     def test_transfer_medians_and_staging_budget(self):
         for index in (2, 16):
             case = qualify.CASES[index]

@@ -10,7 +10,7 @@ on:
         required: true
         default: false
       performance:
-        description: Run and enforce the 22-workload matrix after the stress and recovery checks
+        description: Require three consecutive standard 22-workload matrices after stress and recovery
         type: boolean
         required: true
         default: false
@@ -35,7 +35,7 @@ jobs:
               && '["windows","linux"]' || vars.ENABLE_LINUX_GPU_CI == 'true'
               && '["linux"]' || '["windows"]') }}
     runs-on: [self-hosted, "${{ matrix.platform }}", x64, zigml-cuda]
-    timeout-minutes: ${{ inputs.full_day && 1560 || 45 }}
+    timeout-minutes: ${{ inputs.full_day && 1560 || inputs.performance && 90 || 45 }}
     env:
       EVIDENCE: zig-out/ci-${{ github.run_id }}-${{ github.run_attempt }}
       PY: ${{ matrix.platform == 'windows' && 'py -3.13' || 'python3' }}
@@ -121,26 +121,21 @@ jobs:
           check("context.json", "checkout_revision", "recovery")
           print((root / "summary.json").read_text(encoding="utf-8"))
           PYTHON
-      - name: Measure performance on the idle worker
-        if: inputs.performance
-        run: ${{ env.PY }} -B benchmarks/qualify.py ${{ env.EVIDENCE }}/matrix.json
-      - name: Verify the matrix and enforce the performance targets
+      - name: Measure three consecutive matrices on the idle worker
         if: inputs.performance
         shell: bash
         run: |
           set -eo pipefail
-          ${{ env.PY }} -B - <<'PYTHON'
-          import json, os, sys
-          from pathlib import Path
-
-          root = Path(os.environ["EVIDENCE"])
-          data = json.loads((root / "matrix.json").read_bytes())
-          if data["metadata"]["revision"] != os.environ["GITHUB_SHA"]:
-              sys.exit("Wrong checkout in matrix.json")
-          if data["metadata"].get("balanced") is not False:
-              sys.exit("Release checks require the standard timing protocol")
-          PYTHON
-          ${{ env.PY }} -B benchmarks/qualify.py "${EVIDENCE}/matrix.json" --summarize --release | tee "${EVIDENCE}/performance.txt"
+          for i in 1 2 3; do
+            ${{ env.PY }} -B benchmarks/qualify.py "${EVIDENCE}/matrix-${i}.json" --processes 5
+          done
+      - name: Require every matrix to pass the release thresholds
+        if: inputs.performance
+        shell: bash
+        run: |
+          set -eo pipefail
+          ${{ env.PY }} -B benchmarks/check_streak.py --revision "$GITHUB_SHA" \
+            "${EVIDENCE}"/matrix-{1,2,3}.json | tee "${EVIDENCE}/performance.txt"
       - name: Preserve available diagnostics
         if: always() && steps.checkout.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
