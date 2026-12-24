@@ -10,6 +10,8 @@ pub const Options = struct {
     workspace_limit: usize = 8 * 1024 * 1024,
     /// Bound explicit model and request allocations, excluding driver state.
     device_limit: usize = std.math.maxInt(usize),
+    /// Maximum page-locked host bytes for both transfers. Zero disables staging.
+    pinned_limit: usize = 1024 * 1024,
 };
 
 pub const Decision = struct {
@@ -18,6 +20,8 @@ pub const Decision = struct {
     cache_hit: bool = false,
     cpu_ns: u64 = 0,
     cuda_ns: u64 = 0,
+    /// Host bytes used to measure the CUDA candidate, even if CPU won.
+    pinned_bytes: usize = 0,
 };
 
 pub fn Auto(comptime Model: type) type {
@@ -29,6 +33,7 @@ pub fn Auto(comptime Model: type) type {
         const Params = [Model.param_len]f32;
         const Output = [Model.output_len]f32;
         const Scratch = [Model.scratch_len]f32;
+        const Staging = struct { input: Input, output: Output };
         const Key = struct { info: ctx.Info, options: Options };
         pub const Cache = struct {
             pub const compiled_model = Model;
@@ -46,6 +51,7 @@ pub fn Auto(comptime Model: type) type {
         cause: ?anyerror = null,
         gpu: ?Gpu = null,
         request: ?Request = null,
+        staging: ?*Staging = null,
         initialized: bool = false,
 
         /// Initialize in place: request references this object's model and
@@ -91,12 +97,20 @@ pub fn Auto(comptime Model: type) type {
 
             self.gpu = try cuda.prepare(api, Model.plan, self.params, .{ .workspace_limit = limit }, d);
             self.request = try self.gpu.?.request(d);
+            if (@sizeOf(Staging) != 0 and @sizeOf(Staging) <= options.pinned_limit) {
+                var memory: ?*anyopaque = null;
+                d.operation = "cudaMallocHost";
+                try d.runtime(api.cudaMallocHost(&memory, @sizeOf(Staging)));
+                self.staging = @ptrCast(@alignCast(memory orelse return error.DeviceOutOfMemory));
+            }
             if (hit) {
                 self.decision = cache.decision;
                 self.decision.cache_hit = true;
                 return;
             }
             self.decision = try self.calibrate(io, sample.?);
+            if (self.decision.reason == .measured and self.staging != null)
+                self.decision.pinned_bytes = @sizeOf(Staging);
             if (self.decision.device == .cpu) self.release();
             if (self.decision.reason == .measured)
                 cache.* = .{ .key = key, .decision = self.decision };
@@ -129,7 +143,7 @@ pub fn Auto(comptime Model: type) type {
                             std.mem.doNotOptimizeAway(sample);
                             Model.run(sample, self.params, scratch, expected);
                             std.mem.doNotOptimizeAway(expected);
-                        } else try self.request.?.run(sample, output);
+                        } else try self.runCuda(sample, output);
                         const ns: u64 = @intCast(start.durationTo(clock.now(io)).toNanoseconds());
                         if (i >= warmups) timings[block * per_block + i - warmups] = ns;
                     }
@@ -146,10 +160,21 @@ pub fn Auto(comptime Model: type) type {
             return .{ .device = if (gpu < cpu) .cuda else .cpu, .reason = .measured, .cpu_ns = cpu, .cuda_ns = gpu };
         }
 
+        // Always measure the whole host-to-host operation, including both
+        // CPU copies. Never publish staged bytes after a failed completion.
+        fn runCuda(self: *Self, input: *const Input, output: *Output) !void {
+            const request = &self.request.?;
+            if (self.staging) |buffers| {
+                @memcpy(&buffers.input, input);
+                try request.run(&buffers.input, &buffers.output);
+                @memcpy(output, &buffers.output);
+            } else try request.run(input, output);
+        }
+
         pub fn run(self: *Self, input: *const Input, scratch: *Scratch, output: *Output) !void {
             if (!self.initialized) return error.NotPrepared;
-            if (self.request) |*req| {
-                try req.run(input, output);
+            if (self.request != null) {
+                try self.runCuda(input, output);
             } else {
                 Model.run(input, self.params, scratch, output);
             }
@@ -157,7 +182,9 @@ pub fn Auto(comptime Model: type) type {
 
         fn release(self: *Self) void {
             if (self.request) |*req| req.deinit();
+            if (self.staging) |buffers| _ = self.gpu.?.api.cudaFreeHost(buffers);
             if (self.gpu) |*gpu| gpu.deinit();
+            self.staging = null;
             self.request = null;
             self.gpu = null;
         }

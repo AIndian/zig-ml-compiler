@@ -100,9 +100,10 @@ Run `zig build plan`. [`inspect.zig`](../src/inspect.zig) prints the following s
 
 [`src/cpu.zig`](../src/cpu.zig) contains the numerical routine. A **CPU** is the central processing unit. **SIMD** means single instruction, multiple data. It can perform the same arithmetic on several numbers together. Each position in a vector is called a **lane**. A **scalar** is one number.
 
-- [Lines 1–39](../src/cpu.zig#L1-L39) choose a vector width for the target, falling back to four lanes. `m` is the number of input rows, `k` the number of features being summed and `n` the output width. `[m,k] × [k,n]` produces `[m,n]`. A **tile** is the rectangle of results computed together. Each tile spans two vectors across and either eight rows with at least 16 lanes or four rows otherwise.
-- [Lines 41–69](../src/cpu.zig#L41-L69) load two vectors of neighboring weights for each feature. Each row broadcasts its feature value across the lanes and updates two running sums. Reusing the loaded weights across rows saves memory reads. Each result sums the features in order, scales the completed sum by `alpha` when requested, adds optional bias, applies optional ReLU and writes once.
-- [Lines 71–100](../src/cpu.zig#L71-L100) handle the **tail**, any rows or columns left after full tiles. Remaining rows start at column zero. Completed row tiles skip columns already written. With four lanes and eleven outputs, two groups cover eight columns and three scalar steps finish the row. The small demo may use only this scalar loop.
+- [Lines 1–23](../src/cpu.zig#L1-L23) choose the vector width. `m` is the number of input rows, `k` the number of features being summed and `n` the output width. `[m,k] × [k,n]` produces `[m,n]`.
+- [Lines 24–65](../src/cpu.zig#L24-L65) compute a **tile**, a rectangle of results. Each row broadcasts one feature across several vectors of neighboring weights. Independent sums let the CPU work on several columns at once. Each result still accumulates features in order, then applies scaling, bias and ReLU when requested.
+- [Lines 68–109](../src/cpu.zig#L68-L109) cover full tiles of four or eight rows first. For smaller batches and remaining rows, the kernel takes groups of four, two or one and processes more columns at a time. For example, with 16 lanes one row can compute 128 columns together.
+- [Lines 110–143](../src/cpu.zig#L110-L143) handle the **tail**, the remaining columns. Each row resumes after its last completed tile. Full vectors run before individual scalar columns.
 
 ## 5. Read the benchmark and tests
 
@@ -125,9 +126,10 @@ A **checksum** is a quick summary. Swapping two predictions preserves their sum,
 | [root.zig 33](../src/root.zig#L33) | A single fused layer consumed scratch, mishandled duplicate ReLU or produced the wrong values. |
 | [root.zig 48](../src/root.zig#L48) | Alternating buffers, parameter offsets or a second call using the same scratch produced stale results. |
 | [root.zig 70](../src/root.zig#L70) | A wider layer late in a two-row network needed more live storage than planned. |
-| [cpu.zig 102](../src/cpu.zig#L102) | A narrow, full-vector or mixed-width product differed from simple scalar loops for one of four bias/activation combinations. |
-| [cpu.zig 133](../src/cpu.zig#L133) | Adding bias too early lost it during cancellation. In `f32`, adding 1 to `10²⁰` can round away. Summing `10²⁰` and `−10²⁰` first preserves the later bias of 1. |
-| [cpu.zig 145](../src/cpu.zig#L145) | A full tile, a partial row or a partial column differed from a scalar result. |
+| [cpu.zig 145](../src/cpu.zig#L145) | A narrow, full-vector or mixed-width product differed from simple scalar loops for one of four bias/activation combinations. |
+| [cpu.zig 176](../src/cpu.zig#L176) | Adding bias too early lost it during cancellation. In `f32`, adding 1 to `10²⁰` can round away. Summing `10²⁰` and `−10²⁰` first preserves the later bias of 1. |
+| [cpu.zig 188](../src/cpu.zig#L188) and [217](../src/cpu.zig#L217) | A short batch skipped a result, overwrote a neighboring value or changed the order of additions. |
+| [cpu.zig 236](../src/cpu.zig#L236) | A full tile, a partial row or a partial column differed from a scalar result. |
 | [plan.zig 222](../src/plan.zig#L222) | The compiler missed an empty dimension or incompatible inner width across 128 seeded trials. |
 | [reference.zig 46](../tests/reference.zig#L46) | A hand-computed 3×5×7 layer was wrong, or its first output failed to expose deliberately reversed bias. |
 | [reference.zig 96](../tests/reference.zig#L96) | The compiled result diverged from independent, unfused 64-bit calculations on a generated graph. |

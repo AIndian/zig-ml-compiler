@@ -140,7 +140,7 @@ jobs:
           if data["metadata"].get("balanced") is not False:
               sys.exit("Release checks require the standard timing protocol")
           PYTHON
-          ${{ env.PY }} -B benchmarks/qualify.py "${EVIDENCE}/matrix.json" --summarize --enforce | tee "${EVIDENCE}/performance.txt"
+          ${{ env.PY }} -B benchmarks/qualify.py "${EVIDENCE}/matrix.json" --summarize --release | tee "${EVIDENCE}/performance.txt"
       - name: Preserve available diagnostics
         if: always() && steps.checkout.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

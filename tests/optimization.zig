@@ -45,6 +45,7 @@ test "calibration rejects a bad intermediate block before it can be hidden by la
     try expect(Fault.downloads == 15);
     try expect(runner.decision.reason == .invalid_output and runner.decision.device == .cpu);
     try expect(cache.key == null and runner.request == null);
+    try expect(runner.staging == null and runner.decision.pinned_bytes == 0);
     var scratch: [Model.scratch_len]f32 = undefined;
     var y: [2]f32 = undefined;
     try runner.run(&x, &scratch, &y);
@@ -90,6 +91,142 @@ test "automatic selection caches measurements, invalidates changes and falls bac
     runner.deinit();
     try runner.init(io, &api, &params, null, &cache, .{ .workspace_limit = 0 });
     try expect(runner.decision.reason == .unknown and cache.key == null);
+}
+
+const staged_bytes = (Model.input_len + Model.output_len) * @sizeOf(f32);
+
+// Use a real key and measured decision. Force only the device so even a
+// machine where the tiny model favors CPU exercises the CUDA cache hit.
+fn cachedCuda(api: *const cuda.Api) !cuda.Auto(Model).Cache {
+    const Auto = cuda.Auto(Model);
+    var cache: Auto.Cache = .{};
+    var runner: Auto = .{};
+    defer runner.deinit();
+    try runner.init(std.testing.io, api, &params, &x, &cache, .{});
+    try expect(cache.decision.reason == .measured and cache.decision.pinned_bytes == staged_bytes);
+    cache.decision.device = .cuda;
+    return cache;
+}
+
+test "automatic dispatch respects the combined staging limit and invalidates a changed policy" {
+    var api = try cuda.Api.open();
+    defer api.close();
+    const Auto = cuda.Auto(Model);
+    var cache: Auto.Cache = .{};
+    var runner: Auto = .{};
+    defer runner.deinit();
+    const io = std.testing.io;
+    try runner.init(io, &api, &params, &x, &cache, .{ .pinned_limit = staged_bytes });
+    try expect(runner.decision.pinned_bytes == staged_bytes);
+    try expect((runner.staging != null) == (runner.decision.device == .cuda));
+    runner.deinit();
+    try runner.init(io, &api, &params, null, &cache, .{ .pinned_limit = staged_bytes - 1 });
+    try expect(!runner.decision.cache_hit and cache.key == null and runner.staging == null);
+    runner.deinit();
+
+    for ([_]usize{ staged_bytes - 1, 0 }) |limit| {
+        try runner.init(io, &api, &params, &x, &cache, .{ .pinned_limit = limit });
+        try expect(runner.decision.reason == .measured and runner.decision.pinned_bytes == 0);
+        runner.deinit();
+        // Exercise the CUDA branch regardless of which backend won on this host.
+        cache.decision.device = .cuda;
+        try runner.init(io, &api, &params, null, &cache, .{ .pinned_limit = limit });
+        try expect(runner.decision.cache_hit and runner.request != null and runner.staging == null);
+        var scratch: [Model.scratch_len]f32 = undefined;
+        var y: [Model.output_len]f32 = undefined;
+        try runner.run(&x, &scratch, &y);
+        try same(f32, &answer, &y);
+        runner.deinit();
+    }
+}
+
+test "a failed pin on a cached CUDA choice falls back to CPU and permits a clean retry" {
+    const Fault = struct {
+        fn fail(_: *?*anyopaque, _: usize) callconv(.c) c_int {
+            return 2; // cudaErrorMemoryAllocation
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    var local = api;
+    local.cudaMallocHost = Fault.fail;
+    var cache = try cachedCuda(&api);
+    var runner: cuda.Auto(Model) = .{};
+    defer runner.deinit();
+    const io = std.testing.io;
+    const before = cache;
+    try runner.init(io, &local, &params, null, &cache, .{});
+    try expect(runner.decision.device == .cpu and runner.decision.reason == .memory);
+    try expect(runner.decision.pinned_bytes == 0 and runner.staging == null and runner.request == null);
+    try expect(std.meta.eql(before, cache));
+    var scratch: [Model.scratch_len]f32 = undefined;
+    var y: [Model.output_len]f32 = @splat(-100);
+    try runner.run(&x, &scratch, &y);
+    try same(f32, &answer, &y);
+    runner.deinit();
+    try runner.init(io, &api, &params, null, &cache, .{});
+    try expect(runner.decision.cache_hit and runner.staging != null and std.meta.eql(before, cache));
+    try runner.run(&.{ -2, 1, 1, 2 }, &scratch, &y);
+    try same(f32, &.{ -2.5, 7.5 }, &y);
+}
+
+test "staging is reused, hides failed CUDA output and is freed after a failed request" {
+    const Probe = struct {
+        const Handle = ?*anyopaque;
+        threadlocal var original: *const cuda.Api = undefined;
+        threadlocal var allocations: usize = 0;
+        threadlocal var frees: usize = 0;
+        threadlocal var size: usize = 0;
+
+        fn alloc(ptr: *Handle, bytes: usize) callconv(.c) c_int {
+            const rc = original.cudaMallocHost(ptr, bytes);
+            if (rc == 0) {
+                allocations += 1;
+                size = bytes;
+            }
+            return rc;
+        }
+        fn free(ptr: Handle) callconv(.c) c_int {
+            const rc = original.cudaFreeHost(ptr);
+            if (rc == 0) frees += 1;
+            return rc;
+        }
+        fn failAfterCompletion(event: Handle) callconv(.c) c_int {
+            const rc = original.cudaEventSynchronize(event);
+            return if (rc == 0) 709 else rc;
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    var cache = try cachedCuda(&api);
+    var local = api;
+    Probe.original = &api;
+    Probe.allocations = 0;
+    Probe.frees = 0;
+    local.cudaMallocHost = Probe.alloc;
+    local.cudaFreeHost = Probe.free;
+    var runner: cuda.Auto(Model) = .{};
+    defer runner.deinit();
+    try runner.init(std.testing.io, &local, &params, null, &cache, .{});
+    try expect(runner.staging != null and runner.decision.pinned_bytes == staged_bytes);
+    try expect(Probe.allocations == 1 and Probe.size == staged_bytes);
+
+    var scratch: [Model.scratch_len]f32 = undefined;
+    var y: [Model.output_len]f32 = undefined;
+    try runner.run(&x, &scratch, &y);
+    try same(f32, &answer, &y);
+    try runner.run(&.{ -2, 1, 1, 2 }, &scratch, &y);
+    try same(f32, &.{ -2.5, 7.5 }, &y);
+    // The download succeeds internally, but the caller must see no change
+    // if the completion check fails or the failed request is submitted again.
+    local.cudaEventSynchronize = Probe.failAfterCompletion;
+    y = @splat(-100);
+    try std.testing.expectError(error.CudaRuntimeFailure, runner.run(&x, &scratch, &y));
+    try same(f32, &.{ -100, -100 }, &y);
+    try std.testing.expectError(error.RequestFailed, runner.run(&x, &scratch, &y));
+    try same(f32, &.{ -100, -100 }, &y);
+    runner.deinit();
+    try expect(Probe.allocations == 1 and Probe.frees == 1);
 }
 
 test "bounded algorithm measurements honor a zero budget and preserve both layers" {

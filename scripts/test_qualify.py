@@ -55,22 +55,28 @@ class Matrix(unittest.TestCase):
             row = dict(decision=dict(device=device))
             self.assertEqual(qualify.dispatch_ratios(row, results), (1.1, expected))
 
-    def test_fast_device_choice_cannot_hide_slow_auto_calls(self):
-        # Each selected CPU ties for fastest in isolation. Even if
-        # all shape medians pass, eight misses out of 75 must block release.
+    def matrix(self, *, balanced=False, processes=5):
         runs = []
         auto = []
-        for rep in range(5):
+        for rep in range(processes):
             rows = []
             for case in qualify.common.rotate(qualify.CASES, rep * 5):
                 row = fixture(qualify.CASES.index(case))
                 row.update(gpu="fixture", zig="test")
                 row["results"] = qualify.common.rotate(row["results"], rep)
+                order = [r["mode"] for r in row["results"]]
+                row["mode_order"] = qualify.execution_order(order, balanced and case[0] == "sweep")
                 if case[0] == "sweep":
                     auto.append(next(r for r in row["results"] if r["mode"] == "auto"))
                 rows.append(row)
-            runs.append(dict(round=rep, rows=rows, process_peak_bytes=1024))
-        data = dict(runs=runs, metadata=dict(processes=5, zig="test"))
+            runs.append(dict(round=rep, rows=rows, process_peak_bytes=1024,
+                             scheduling=dict(platform="windows", process_mask=15,
+                                             system_mask=15, priority_class=32)))
+        return dict(runs=runs, metadata=dict(processes=processes, zig="test", balanced=balanced)), auto
+
+    def test_fast_device_choice_cannot_hide_slow_auto_calls(self):
+        # The historical 90% check counts measured latency, not device choice.
+        data, auto = self.matrix()
         for result in auto[:7]:
             result["wall_ns"] = [12] * 1000
         auto[7]["wall_ns"] = [11] * 1000
@@ -78,6 +84,39 @@ class Matrix(unittest.TestCase):
             self.assertTrue(qualify.summarize(data))
             auto[7]["wall_ns"] = [12] * 1000
             self.assertFalse(qualify.summarize(data))
+
+    def test_release_latency_boundary_scales_with_process_count(self):
+        for processes in (5, 6):
+            data, auto = self.matrix(processes=processes)
+            for result in auto[:processes]:
+                result["wall_ns"] = [12] * 1000
+            with redirect_stdout(StringIO()):
+                self.assertTrue(qualify.summarize(data, release=True))
+                auto[processes]["wall_ns"] = [12] * 1000
+                self.assertFalse(qualify.summarize(data, release=True))
+
+    def test_release_requires_standard_protocol_and_normal_workers(self):
+        data, _ = self.matrix()
+        run = data["runs"][-1]
+        run["scheduling"]["process_mask"] = 4
+        with redirect_stdout(StringIO()):
+            self.assertFalse(qualify.summarize(data, release=True))
+            del run["scheduling"]
+            self.assertFalse(qualify.summarize(data, release=True))
+            self.assertTrue(qualify.summarize(data))
+            balanced, _ = self.matrix(balanced=True)
+            self.assertFalse(qualify.summarize(balanced, release=True))
+
+    def test_worker_affinity_priority_and_policy(self):
+        linux = dict(platform="linux", affinity=[0, 1], online=2, policy=0, nice=0)
+        windows = dict(platform="windows", process_mask=3, system_mask=3, priority_class=32)
+        for record in (linux, windows):
+            self.assertTrue(qualify.normal_schedule(record))
+            for key in record:
+                self.assertFalse(qualify.normal_schedule({k: v for k, v in record.items() if k != key}))
+        for change in (dict(affinity=[1]), dict(affinity=[1, 1]), dict(nice=5), dict(policy=1)):
+            self.assertFalse(qualify.normal_schedule(linux | change))
+        self.assertFalse(qualify.normal_schedule(windows | dict(priority_class=128)))
 
     def test_coverage(self):
         self.assertEqual(len(set(qualify.CASES)), 22)

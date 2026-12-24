@@ -83,6 +83,43 @@ def validate_case(row, case, rep, balanced=False):
                 "invalid cuBLASLt selection")
 
 
+def worker_schedule(proc):
+    """Read the worker's launch settings without modifying its scheduling."""
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = ctypes.c_void_p(proc._handle)
+        process, system = ctypes.c_size_t(), ctypes.c_size_t()
+        if not kernel.GetProcessAffinityMask(handle, ctypes.byref(process), ctypes.byref(system)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        priority = kernel.GetPriorityClass(handle)
+        if not priority:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return dict(platform="windows", process_mask=process.value, system_mask=system.value,
+                    priority_class=priority)
+    if sys.platform.startswith("linux"):
+        return dict(platform="linux", affinity=sorted(os.sched_getaffinity(proc.pid)),
+                    online=os.sysconf("SC_NPROCESSORS_ONLN"), policy=os.sched_getscheduler(proc.pid),
+                    nice=os.getpriority(os.PRIO_PROCESS, proc.pid))
+    return None
+
+
+def normal_schedule(record):
+    """Require full CPU availability and normal priority. Reject restricted cpusets."""
+    if not isinstance(record, dict):
+        return False
+    if record.get("platform") == "windows":
+        mask = record.get("process_mask")
+        return (type(mask) is int and mask > 0 and mask == record.get("system_mask")
+                and record.get("priority_class") == 0x20)  # NORMAL_PRIORITY_CLASS
+    if record.get("platform") == "linux":
+        cpus = record.get("affinity")
+        return (isinstance(cpus, list) and len(cpus) > 0 and len(cpus) == record.get("online")
+                and all(type(c) is int and c >= 0 for c in cpus) and cpus == sorted(set(cpus))
+                and record.get("policy") == 0 and record.get("nice") == 0)  # SCHED_OTHER
+    return False
+
+
 def collect(zig, repetitions, balanced=False):
     output = common.output
     require(repetitions >= MIN_RUNS, "need at least five independent processes")
@@ -106,6 +143,7 @@ def collect(zig, repetitions, balanced=False):
         command = [exe, str(rep)] + (["--balanced"] if balanced else [])
         with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
             try:
+                scheduling = worker_schedule(proc)
                 for line in proc.stdout:
                     row = json.loads(line)
                     case = CASES[(len(rows) + rep*5) % len(CASES)]
@@ -125,7 +163,8 @@ def collect(zig, repetitions, balanced=False):
                 raise subprocess.CalledProcessError(proc.returncode, proc.args)
             peak = common.peak_bytes(proc) or peak
         require(len(rows) == len(CASES), "worker ended early")
-        runs.append(dict(round=rep, gpu_before=load, process_peak_bytes=peak, rows=rows))
+        runs.append(dict(round=rep, gpu_before=load, process_peak_bytes=peak, rows=rows,
+                         scheduling=scheduling))
         print(f"Verified process {rep+1}/{repetitions}", flush=True)
     return dict(metadata=meta, runs=runs)
 
@@ -145,7 +184,7 @@ def dispatch_ratios(row, results):
     return median(results["auto"]["wall_ns"]) / faster, selected / faster
 
 
-def summarize(data):
+def summarize(data, *, release=False):
     runs, meta = data["runs"], data["metadata"]
     balanced = meta.get("balanced", False)
     require(type(balanced) is bool, "invalid timing protocol")
@@ -200,7 +239,15 @@ def summarize(data):
           instances, "/", decisions, "individual decisions")
     print("Peak working set bytes", max(run["process_peak_bytes"] for run in runs),
           "peak explicit GPU bytes", max(r["explicit_device_bytes"] for run in runs for r in run["rows"]))
-    return matches / sweep >= .90 and instances / decisions >= .90 and min(rates) >= .90
+    passed = matches / sweep >= .90 and instances / decisions >= .90 and min(rates) >= .90
+    if release:
+        normal = sum(normal_schedule(run.get("scheduling")) for run in runs)
+        standard = meta.get("balanced") is False
+        required = 14 * len(runs)  # 15 decisions per worker, 70 of 75 for the standard five.
+        print(f"Standard timing {standard}, normal scheduling {normal}/{len(runs)} workers, "
+              f"individual latency passes {instances}/{decisions} (minimum {required})")
+        passed = passed and standard and normal == len(runs) and instances >= required
+    return passed
 
 
 def main():
@@ -212,7 +259,11 @@ def main():
     parser.add_argument("--balanced", action="store_true",
                         help="Diagnostic run with ten counterbalanced blocks per sweep mode")
     parser.add_argument("--enforce", action="store_true", help="Exit nonzero on a performance target miss")
+    parser.add_argument("--release", action="store_true",
+                        help="Enforce standard timing, normal scheduling and at least 70/75 latency passes")
     args = parser.parse_args()
+    if args.release and args.balanced:
+        parser.error("Release qualification requires the standard timing protocol")
     if args.summarize:
         if args.balanced:
             parser.error("The saved file determines the timing protocol")
@@ -224,10 +275,12 @@ def main():
         data = collect(str(Path(zig).resolve()), args.processes, args.balanced)
         with args.file.open("x", encoding="utf-8", newline="\n") as f:
             print(json.dumps(data, separators=(",", ":"), allow_nan=False), file=f)
-    passed = summarize(data)
+    passed = summarize(data, release=args.release)
     label = "Balanced diagnostic targets" if data["metadata"].get("balanced") else "Matrix performance targets"
+    if args.release:
+        label = "Release performance targets"
     print(label, "PASS" if passed else "HOLD")
-    if args.enforce and not passed:
+    if (args.enforce or args.release) and not passed:
         raise SystemExit(1)
 
 
