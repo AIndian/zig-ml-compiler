@@ -38,7 +38,14 @@ def modes(case):
     return ["cpu", "host", "resident", "queued"]
 
 
-def validate_case(row, case, rep):
+def execution_order(order, balanced):
+    if not balanced:
+        return order
+    rotations = [common.rotate(order, i) for i in range(len(order))]
+    return [mode for block in rotations + [block[::-1] for block in rotations] for mode in block]
+
+
+def validate_case(row, case, rep, balanced=False):
     kind, m, k, n = case
     require(row["case"] == dict(kind=kind, m=m, k=k, n=n), "missing or misordered workload")
     require((row["optimize"], row["threads"], row["precision"], row["warmups"])
@@ -47,6 +54,10 @@ def validate_case(row, case, rep):
             and row["first_cpu_ns"] >= 0, "invalid cold timing or allocations")
     order = common.rotate(modes(case), rep + CASES.index(case))
     require([r["mode"] for r in row["results"]] == order, "incorrect mode order")
+    # The original single-block records predate explicit mode_order.
+    schedule = execution_order(order, balanced and kind == "sweep")
+    require(row.get("mode_order", None if balanced else order) == schedule,
+            "missing or incorrect timing block order")
     for result in row["results"]:
         mode = result["mode"]
         group = 50 if mode == "queued" or (mode == "cpu" and m <= 3 and k < 128) else 1
@@ -72,13 +83,13 @@ def validate_case(row, case, rep):
                 "invalid cuBLASLt selection")
 
 
-def collect(zig, repetitions):
+def collect(zig, repetitions, balanced=False):
     output = common.output
     require(repetitions >= MIN_RUNS, "need at least five independent processes")
     require(not output("git", "status", "--porcelain", "--", "build.zig", "build.zig.zon", "src",
                        "benchmarks/qualify.py", "benchmarks/cuda_collect.py"), "commit the sources first")
     meta = dict(revision=output("git", "rev-parse", "HEAD"), os=platform.platform(), zig=output(zig, "version"),
-                processor=common.cpu_name(), build=BUILD, processes=repetitions,
+                processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced,
                 gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
@@ -92,12 +103,13 @@ def collect(zig, repetitions):
         load = common.gpu_snapshot()
         rows = []
         peak = 0
-        with subprocess.Popen([exe, str(rep)], stdout=subprocess.PIPE) as proc:
+        command = [exe, str(rep)] + (["--balanced"] if balanced else [])
+        with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
             try:
                 for line in proc.stdout:
                     row = json.loads(line)
                     case = CASES[(len(rows) + rep*5) % len(CASES)]
-                    validate_case(row, case, rep)
+                    validate_case(row, case, rep, balanced)
                     rows.append(row)
                     if sys.platform.startswith("linux"):
                         try:
@@ -135,6 +147,8 @@ def dispatch_ratios(row, results):
 
 def summarize(data):
     runs, meta = data["runs"], data["metadata"]
+    balanced = meta.get("balanced", False)
+    require(type(balanced) is bool, "invalid timing protocol")
     require(len(runs) == meta["processes"] >= MIN_RUNS, "missing processes")
     grouped = {case: [] for case in CASES}
     gpu = runs[0]["rows"][0]["gpu"]
@@ -142,7 +156,7 @@ def summarize(data):
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
         for case, row in zip(common.rotate(CASES, rep*5), run["rows"], strict=True):
-            validate_case(row, case, rep)
+            validate_case(row, case, rep, balanced)
             require(row["gpu"] == gpu and row["zig"] == meta["zig"], "device or toolchain changed")
             grouped[case].append(row)
             calls += 1000 * len(row["results"])
@@ -150,6 +164,7 @@ def summarize(data):
     matches = instances = decisions = 0
     fastest = close = misses_on_close = 0
     rates = []
+    print("Timing protocol", "balanced sweep diagnostic" if balanced else "standard")
     print("Pooled wall time per call in microseconds, median/p95/p99, examples per second")
     for case, rows in grouped.items():
         print(*case)
@@ -194,19 +209,24 @@ def main():
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--processes", type=int, default=MIN_RUNS)
     parser.add_argument("--summarize", action="store_true")
+    parser.add_argument("--balanced", action="store_true",
+                        help="Diagnostic run with ten counterbalanced blocks per sweep mode")
     parser.add_argument("--enforce", action="store_true", help="Exit nonzero on a performance target miss")
     args = parser.parse_args()
     if args.summarize:
+        if args.balanced:
+            parser.error("The saved file determines the timing protocol")
         data = json.loads(args.file.read_bytes())
     else:
         zig = shutil.which(args.zig)
         if not zig or args.file.exists():
             parser.error("Use a valid Zig executable and a new output file")
-        data = collect(str(Path(zig).resolve()), args.processes)
+        data = collect(str(Path(zig).resolve()), args.processes, args.balanced)
         with args.file.open("x", encoding="utf-8", newline="\n") as f:
             print(json.dumps(data, separators=(",", ":"), allow_nan=False), file=f)
     passed = summarize(data)
-    print("Matrix performance targets", "PASS" if passed else "HOLD")
+    label = "Balanced diagnostic targets" if data["metadata"].get("balanced") else "Matrix performance targets"
+    print(label, "PASS" if passed else "HOLD")
     if args.enforce and not passed:
         raise SystemExit(1)
 

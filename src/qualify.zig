@@ -108,7 +108,7 @@ const Result = struct {
     checked: usize,
 };
 
-fn run(comptime s: Case, round: usize, smoke: bool, api: *const cuda.Api, io: std.Io, out: *std.Io.Writer, open_ns: u64) !void {
+fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const cuda.Api, io: std.Io, out: *std.Io.Writer, open_ns: u64) !void {
     const Model = s.model();
     const input = try alloc.create([Model.input_len]f32);
     defer alloc.destroy(input);
@@ -180,11 +180,21 @@ fn run(comptime s: Case, round: usize, smoke: bool, api: *const cuda.Api, io: st
     const events = try alloc.create([5][samples]u64);
     defer alloc.destroy(events);
     var results: [5]Result = undefined;
-    for (0..modes.len) |i| {
+    // Diagnostic only. Give each sweep mode every position twice, once
+    // in each direction. Keep samples in execution order within each mode.
+    const blocks: usize = if (balanced and s.kind == .sweep) 2 * modes.len else 1;
+    var order: [50]Mode = undefined;
+    for (0..blocks * modes.len) |step| {
+        const block = step / modes.len;
+        const slot = step % modes.len;
+        const pos = if (block < modes.len) slot else modes.len - 1 - slot;
+        const i = (pos + block) % modes.len;
         const mode = modes[(i + round) % modes.len];
+        order[step] = mode;
         const gpu_time = mode != .cpu and mode != .auto;
         const group: usize = if (mode == .queued or (mode == .cpu and s.m <= 3 and s.k < 128)) 50 else 1;
-        const count = (if (smoke) @as(usize, 50) else samples) / group;
+        const count = (if (smoke) @as(usize, 50) else samples) / group / blocks;
+        const offset = block * count;
         const warm: usize = if (smoke) 2 else warmups;
         for (0..count + warm) |j| {
             if (j == warm) {
@@ -222,12 +232,12 @@ fn run(comptime s: Case, round: usize, smoke: bool, api: *const cuda.Api, io: st
             if (gpu_time) try req.finish();
             const ns = elapsed(io, start);
             if (j < warm) continue;
-            wall[i][j - warm] = ns;
-            if (gpu_time) events[i][j - warm] = try req.elapsedNs();
+            wall[i][offset + j - warm] = ns;
+            if (gpu_time) events[i][offset + j - warm] = try req.elapsedNs();
         }
         if (gpu_time and mode != .host) try req.download(y);
         if (!std.mem.eql(f32, y, expected)) return error.OutputMismatch;
-        results[i] = .{ .mode = mode, .calls_per_sample = group, .wall_ns = wall[i][0..count], .event_ns = if (gpu_time) events[i][0..count] else &.{}, .checked = y.len };
+        results[i] = .{ .mode = mode, .calls_per_sample = group, .wall_ns = wall[i][0 .. offset + count], .event_ns = if (gpu_time) events[i][0 .. offset + count] else &.{}, .checked = y.len };
     }
 
     try std.json.Stringify.value(.{
@@ -238,6 +248,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, api: *const cuda.Api, io: st
         .precision = "fp32",
         .threads = 1,
         .warmups = if (smoke) @as(usize, 2) else warmups,
+        .mode_order = order[0 .. blocks * modes.len],
         .open_ns = open_ns,
         .prepare_ns = prepare_ns,
         .first_cpu_ns = first_cpu,
@@ -258,7 +269,8 @@ pub fn main(init: std.process.Init) !void {
     if (args.len < 2 or args.len > 3) return error.ExpectedRound;
     const round = try std.fmt.parseInt(usize, args[1], 10);
     const smoke = args.len == 3 and std.mem.eql(u8, args[2], "--smoke");
-    if (args.len == 3 and !smoke) return error.InvalidMode;
+    const balanced = args.len == 3 and std.mem.eql(u8, args[2], "--balanced");
+    if (args.len == 3 and !smoke and !balanced) return error.InvalidMode;
     var buf: [8192]u8 = undefined;
     var out = std.Io.File.Writer.init(.stdout(), init.io, &buf);
     const start = clock.now(init.io);
@@ -268,7 +280,7 @@ pub fn main(init: std.process.Init) !void {
     for (0..cases.len) |i| {
         const index = (i + (round % cases.len) * 5) % cases.len;
         inline for (cases, 0..) |s, j| {
-            if (index == j) try run(s, round % 20 + j, smoke, &api, init.io, &out.interface, open_ns);
+            if (index == j) try run(s, round % 20 + j, smoke, balanced, &api, init.io, &out.interface, open_ns);
         }
     }
 }

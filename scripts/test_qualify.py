@@ -29,6 +29,25 @@ def fixture(index):
 
 
 class Matrix(unittest.TestCase):
+    def test_balanced_sweep_preserves_samples_and_cannot_replace_standard_data(self):
+        case = qualify.CASES[2]
+        row = fixture(2)
+        order = [r["mode"] for r in row["results"]]
+        schedule = qualify.execution_order(order, True)
+        self.assertEqual(len(schedule), 50)
+        for slot in range(5):
+            self.assertCountEqual(schedule[slot::5], order * 2)
+        row["mode_order"] = schedule
+        qualify.validate_case(row, case, 0, balanced=True)
+        with self.assertRaises(ValueError):
+            qualify.validate_case(row, case, 0)
+        row["mode_order"][0] = order[1]
+        with self.assertRaises(ValueError):
+            qualify.validate_case(row, case, 0, balanced=True)
+        del row["mode_order"]
+        with self.assertRaises(ValueError):
+            qualify.validate_case(row, case, 0, balanced=True)
+
     def test_dispatch_compares_both_device_choices_to_the_faster_path(self):
         results = {mode: dict(wall_ns=[ns] * 3) for mode, ns in
                    (("host", 100), ("cpu", 120), ("auto", 110))}
