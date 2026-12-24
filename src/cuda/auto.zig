@@ -12,6 +12,8 @@ pub const Options = struct {
     device_limit: usize = std.math.maxInt(usize),
     /// Maximum page-locked host bytes for both transfers. Zero disables staging.
     pinned_limit: usize = 1024 * 1024,
+    /// Limit the CPU copy of weights in panel order. Zero keeps row-major weights.
+    cpu_pack_limit: usize = 1024 * 1024,
     /// Shared additional wall-clock budget, checked between predictions.
     /// Zero keeps just the three initial passes.
     confirmation_ns: u64 = 50 * std.time.ns_per_ms,
@@ -33,6 +35,8 @@ pub const Decision = struct {
     staged_samples: usize = 0,
     /// Host bytes used to measure the CUDA candidate, even if CPU won.
     pinned_bytes: usize = 0,
+    /// Host bytes used to prepare the CPU candidate, even when CUDA wins.
+    cpu_packed_bytes: usize = 0,
 
     pub fn useStaging(self: Decision) bool {
         return self.device == .cuda and (self.staged_ns orelse return false) < self.direct_ns;
@@ -49,6 +53,7 @@ pub fn Auto(comptime Model: type) type {
         const Output = [Model.output_len]f32;
         const Scratch = [Model.scratch_len]f32;
         const Staging = struct { input: Input, output: Output };
+        const Panels = @import("../cpu_panels.zig").Panels(Model);
         const Path = enum { cpu, direct, pinned };
         const Key = struct { info: ctx.Info, options: Options };
         pub const Cache = struct {
@@ -68,6 +73,7 @@ pub fn Auto(comptime Model: type) type {
         gpu: ?Gpu = null,
         request: ?Request = null,
         staging: ?*Staging = null,
+        panels: ?*Panels = null,
         initialized: bool = false,
 
         /// Initialize in place: request references this object's model and
@@ -81,9 +87,10 @@ pub fn Auto(comptime Model: type) type {
                 return;
             };
             self.select(io, driver, sample, cache, options) catch |err| {
-                self.release();
+                self.releaseCuda();
+                self.freePanels();
                 self.cause = err;
-                self.decision = .{ .reason = if (err == error.DeviceOutOfMemory) .memory else .unavailable };
+                self.decision = .{ .reason = if (err == error.DeviceOutOfMemory or err == error.OutOfMemory) .memory else .unavailable };
             };
         }
 
@@ -93,12 +100,19 @@ pub fn Auto(comptime Model: type) type {
             const key: Key = .{ .info = info, .options = options };
             const hit = cache.key != null and std.meta.eql(cache.key.?, key);
             if (!hit) cache.clear();
+            if (!hit and sample == null) return;
+            // Only the timings are cached. Repack the current caller's
+            // immutable weights on a CPU hit, and skip all packing on a GPU hit.
+            if (Panels != void and @sizeOf(Panels) <= options.cpu_pack_limit and
+                (!hit or cache.decision.device == .cpu))
+            {
+                self.panels = try Panels.create(std.heap.page_allocator, self.params);
+            }
             if (hit and cache.decision.device == .cpu) {
                 self.decision = cache.decision;
                 self.decision.cache_hit = true;
                 return;
             }
-            if (!hit and sample == null) return;
 
             try d.runtime(api.cudaSetDevice(info.device));
             var free: usize = 0;
@@ -127,10 +141,14 @@ pub fn Auto(comptime Model: type) type {
                 return;
             }
             self.decision = try self.calibrate(io, sample.?, options.confirmation_ns);
+            if (self.decision.reason == .measured and self.panels != null)
+                self.decision.cpu_packed_bytes = @sizeOf(Panels);
+            if (self.decision.cpu_packed_bytes == 0 or self.decision.device != .cpu)
+                self.freePanels();
             if (self.decision.reason == .measured and self.staging != null)
                 self.decision.pinned_bytes = @sizeOf(Staging);
             if (self.decision.device == .cpu) {
-                self.release();
+                self.releaseCuda();
             } else if (!self.decision.useStaging()) {
                 self.freeStaging();
             }
@@ -146,11 +164,18 @@ pub fn Auto(comptime Model: type) type {
             return true;
         }
 
+        inline fn runCpu(self: *Self, input: *const Input, scratch: *Scratch, output: *Output) void {
+            if (Panels != void) {
+                if (self.panels) |panels| return panels.run(input, self.params, output);
+            }
+            Model.run(input, self.params, scratch, output);
+        }
+
         inline fn predict(self: *Self, path: Path, sample: *const Input, scratch: *Scratch, expected: *Output, output: *Output, staged: ?*Output) !void {
             switch (path) {
                 .cpu => {
                     std.mem.doNotOptimizeAway(sample);
-                    Model.run(sample, self.params, scratch, expected);
+                    self.runCpu(sample, scratch, expected);
                     std.mem.doNotOptimizeAway(expected);
                 },
                 .direct => try self.request.?.runSync(sample, output),
@@ -168,6 +193,13 @@ pub fn Auto(comptime Model: type) type {
             defer alloc.destroy(output);
             const staged = if (self.staging != null) try alloc.create(Output) else null;
             defer if (staged) |p| alloc.destroy(p);
+
+            // The CPU oracle must remain independent of the packed layout.
+            if (self.panels != null) {
+                Model.run(sample, self.params, scratch, expected);
+                self.runCpu(sample, scratch, output);
+                if (!std.mem.eql(f32, expected, output)) return .{ .reason = .invalid_output };
+            }
 
             // Production reuses the same backend. Alternating every call can
             // evict CPU weights and includes GPU wake-up costs on each trial.
@@ -268,7 +300,14 @@ pub fn Auto(comptime Model: type) type {
             if (self.request != null) {
                 try self.runCuda(input, output);
             } else {
-                Model.run(input, self.params, scratch, output);
+                self.runCpu(input, scratch, output);
+            }
+        }
+
+        fn freePanels(self: *Self) void {
+            if (Panels != void) {
+                if (self.panels) |panels| std.heap.page_allocator.destroy(panels);
+                self.panels = null;
             }
         }
 
@@ -277,7 +316,7 @@ pub fn Auto(comptime Model: type) type {
             self.staging = null;
         }
 
-        fn release(self: *Self) void {
+        fn releaseCuda(self: *Self) void {
             if (self.request) |*req| req.deinit();
             self.freeStaging();
             if (self.gpu) |*gpu| gpu.deinit();
@@ -286,7 +325,8 @@ pub fn Auto(comptime Model: type) type {
         }
 
         pub fn deinit(self: *Self) void {
-            self.release();
+            self.releaseCuda();
+            self.freePanels();
             self.* = .{};
         }
     };

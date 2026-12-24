@@ -89,3 +89,51 @@ test "scratch covers the largest live pair even when later layers widen" {
     // The two rows after ReLU are [0, 3, 0] and [5, 0, 14].
     try std.testing.expectEqualSlices(f32, &.{ 6, -9 }, &output);
 }
+
+test "prepared CPU panels preserve feature order, parameter offsets and fused operations" {
+    const Panels = @import("cpu_panels.zig").Panels;
+    var rng = std.Random.DefaultPrng.init(0xf175);
+    const k = 19;
+    const n = 256;
+    inline for (.{ 1, 4, 8, 12, 16 }) |m| {
+        const Model = compileGraph(.{
+            .input = .{ .rows = m, .cols = k },
+            .nodes = &.{
+                // This unused node still occupies the first parameter slot.
+                .{ .bias = .{ .src = 0, .width = k } },
+                .{ .matmul = .{ .src = 0, .weights = .{ .rows = k, .cols = n }, .alpha = -0.75 } },
+                .{ .bias = .{ .src = 2, .width = n } },
+                .{ .relu = 3 },
+            },
+            .outputs = if (m == 1) &.{2} else &.{4},
+        }, .{});
+        var inputs: [Model.input_len]f32 = undefined;
+        var params: [Model.param_len]f32 = undefined;
+        for (&params) |*v| v.* = rng.random().float(f32) - 0.5;
+        const P = Panels(Model);
+        try std.testing.expectEqual(k * n * @sizeOf(f32), @sizeOf(P));
+        const p = try P.create(std.testing.allocator, &params);
+        defer std.testing.allocator.destroy(p);
+        var scratch: [Model.scratch_len]f32 = undefined;
+        var reference: [Model.output_len]f32 = undefined;
+        var actual: [Model.output_len]f32 = undefined;
+        for (0..5) |_| {
+            for (&inputs) |*v| v.* = rng.random().float(f32) - 0.5;
+            Model.run(&inputs, &params, &scratch, &reference);
+            p.run(&inputs, &params, &actual);
+            try std.testing.expectEqualSlices(f32, &reference, &actual);
+        }
+    }
+}
+
+test "CPU panels leave partial tiles and exported inputs on the ordinary path" {
+    const Panels = @import("cpu_panels.zig").Panels;
+    inline for (.{ 3, 4, 8 }, .{ 256, 255, 256 }) |m, n| {
+        const Model = compileGraph(.{
+            .input = .{ .rows = m, .cols = 17 },
+            .nodes = &.{.{ .matmul = .{ .src = 0, .weights = .{ .rows = 17, .cols = n } } }},
+            .outputs = if (m == 8) &.{ 0, 1 } else &.{1},
+        }, .{});
+        try std.testing.expect(Panels(Model) == void);
+    }
+}

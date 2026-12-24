@@ -13,6 +13,7 @@ pub const Diagnostic = ctx.Diagnostic;
 pub const probe = ctx.probe;
 pub const DeviceBuffer = request_mod.DeviceBuffer;
 pub const Auto = @import("cuda/auto.zig").Auto;
+pub const AutoOptions = @import("cuda/auto.zig").Options;
 
 pub const Precision = enum { fp32, fp16 };
 pub const Options = struct {

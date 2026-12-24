@@ -14,6 +14,51 @@ const x = [_]f32{ 1, 2, -2, 1 };
 const params = [_]f32{ 1, -1, 1, 0, 1, 2, 1, 0, -1, 2, -1, 1, 0.5 };
 const answer = [_]f32{ 7.5, -2.5 };
 
+test "CPU panels respect the budget and cache only the choice, never old weights" {
+    const Layer = ml.compile(.{ .rows = 4, .cols = 7 }, &.{
+        .{ .matmul = .{ .rows = 7, .cols = 256 } }, .{ .bias = 256 }, .relu,
+    });
+    const bytes = 7 * 256 * @sizeOf(f32);
+    const Auto = cuda.Auto(Layer);
+    const io = std.testing.io;
+    var api = try cuda.Api.open();
+    defer api.close();
+    var cache: Auto.Cache = .{};
+    var runner: Auto = .{};
+    defer runner.deinit();
+    const input: [Layer.input_len]f32 = @splat(2);
+    var weights: [Layer.param_len]f32 = @splat(1);
+    var scratch: [Layer.scratch_len]f32 = undefined;
+    var output: [Layer.output_len]f32 = undefined;
+    const options: cuda.AutoOptions = .{ .cpu_pack_limit = bytes, .confirmation_ns = 0 };
+    try runner.init(io, &api, &weights, &input, &cache, options);
+    try expect(runner.decision.reason == .measured and runner.decision.cpu_packed_bytes == bytes);
+    try expect((runner.panels != null) == (runner.decision.device == .cpu));
+    runner.deinit();
+    // Exercise both cached routes independently of which engine won.
+    cache.decision.device = .cpu;
+    weights[0] = 3;
+    try runner.init(io, &api, &weights, null, &cache, options);
+    try expect(runner.decision.cache_hit and runner.panels != null and runner.request == null);
+    try runner.run(&input, &scratch, &output);
+    try expect(output[0] == 19 and output[1] == 15);
+    runner.deinit();
+    cache.decision.device = .cuda;
+    try runner.init(io, &api, &weights, null, &cache, options);
+    try expect(runner.decision.cache_hit and runner.panels == null and runner.request != null);
+    runner.deinit();
+    try runner.init(io, &api, &weights, null, &cache, .{ .cpu_pack_limit = bytes - 1, .confirmation_ns = 0 });
+    try expect(cache.key == null and runner.panels == null);
+    runner.deinit();
+    try runner.init(io, &api, &weights, &input, &cache, .{ .cpu_pack_limit = bytes - 1, .confirmation_ns = 0 });
+    try expect(runner.decision.reason == .measured and runner.decision.cpu_packed_bytes == 0);
+    runner.deinit();
+    try runner.init(io, &api, &weights, &input, &cache, .{ .device_limit = 1 });
+    try expect(runner.decision.reason == .memory and runner.panels == null);
+    try runner.run(&input, &scratch, &output);
+    try expect(output[0] == 19 and output[1] == 15);
+}
+
 test "calibration rejects a bad intermediate block before it can be hidden by later predictions" {
     const Fault = struct {
         threadlocal var original: *const cuda.Api = undefined;
