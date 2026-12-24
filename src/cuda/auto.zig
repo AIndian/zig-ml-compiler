@@ -12,9 +12,9 @@ pub const Options = struct {
     device_limit: usize = std.math.maxInt(usize),
     /// Maximum page-locked host bytes for both transfers. Zero disables staging.
     pinned_limit: usize = 1024 * 1024,
-    /// Additional wall-clock budget per competitive path, checked between
-    /// predictions. Zero keeps just the three initial passes.
-    confirmation_ns: u64 = 20 * std.time.ns_per_ms,
+    /// Shared additional wall-clock budget, checked between predictions.
+    /// Zero keeps just the three initial passes.
+    confirmation_ns: u64 = 50 * std.time.ns_per_ms,
 };
 
 pub const Decision = struct {
@@ -25,6 +25,9 @@ pub const Decision = struct {
     cuda_ns: u64 = 0,
     direct_ns: u64 = 0,
     staged_ns: ?u64 = null,
+    initial_cpu_ns: u64 = 0,
+    initial_direct_ns: u64 = 0,
+    initial_staged_ns: ?u64 = null,
     cpu_samples: usize = 0,
     direct_samples: usize = 0,
     staged_samples: usize = 0,
@@ -189,36 +192,42 @@ pub fn Auto(comptime Model: type) type {
                     return .{ .reason = .invalid_output };
             }
             // A short burst can misrank sustained CPU execution and CUDA
-            // transfers. Recheck contenders in contiguous blocks. Include
-            // every timed sample from both phases in the selection median.
+            // transfers. Preserve its results for comparison with steady state.
             const initial = blocks * per_block;
             var medians: [3]u64 = @splat(std.math.maxInt(u64));
             var counts: [3]usize = @splat(0);
-            for (timings[0..paths.len], 0..) |*values, i| {
-                std.mem.sort(u64, values, {}, std.sort.asc(u64));
-                medians[i] = values[initial / 2];
+            for (timings[0..paths.len], 0..) |values, i| {
+                var sorted = values;
+                std.mem.sort(u64, &sorted, {}, std.sort.asc(u64));
+                medians[i] = sorted[initial / 2];
                 counts[i] = initial;
             }
-            const cutoff = std.mem.min(u64, &medians) *| 3;
+            const pilot = medians;
+            const fastest = std.mem.min(u64, &pilot);
+            const cutoff = fastest +| (fastest / 2);
             var contenders: usize = 0;
-            for (medians[0..paths.len]) |ns| contenders += @intFromBool(ns <= cutoff);
-            if (contenders > 1 and budget > 0) {
-                var series: [1023]u64 = undefined;
+            for (pilot[0..paths.len]) |ns| contenders += @intFromBool(ns <= cutoff);
+            // Share a single budget between the leader and candidates within
+            // 50%. Even an unchallenged winner needs a useful latency estimate.
+            const share = budget / contenders;
+            if (share > 0) {
+                var recent: [127]u64 = undefined;
                 for (paths) |path| {
                     const i = @backingInt(path);
-                    if (medians[i] > cutoff or medians[i] > budget / initial) continue;
-                    @memcpy(series[0..initial], &timings[i]);
+                    if (pilot[i] > cutoff or pilot[i] > share / initial) continue;
+                    @memcpy(recent[0..initial], &timings[i]);
                     const start = clock.now(io);
-                    while (counts[i] < series.len) {
+                    while (counts[i] < 2047) {
                         const before = clock.now(io);
                         try self.predict(path, sample, scratch, expected, output, staged);
                         const end = clock.now(io);
-                        series[counts[i]] = @intCast(before.durationTo(end).toNanoseconds());
+                        recent[counts[i] % recent.len] = @intCast(before.durationTo(end).toNanoseconds());
                         counts[i] += 1;
-                        if (start.durationTo(end).toNanoseconds() >= budget) break;
+                        if (start.durationTo(end).toNanoseconds() >= share) break;
                     }
-                    std.mem.sort(u64, series[0..counts[i]], {}, std.sort.asc(u64));
-                    medians[i] = series[counts[i] / 2];
+                    const window = recent[0..@min(counts[i], recent.len)];
+                    std.mem.sort(u64, window, {}, std.sort.asc(u64));
+                    medians[i] = window[window.len / 2];
                 }
                 if (!valid(expected, output) or (staged != null and !valid(expected, staged.?)))
                     return .{ .reason = .invalid_output };
@@ -234,6 +243,9 @@ pub fn Auto(comptime Model: type) type {
                 .cuda_ns = gpu,
                 .direct_ns = direct,
                 .staged_ns = pinned,
+                .initial_cpu_ns = pilot[@backingInt(Path.cpu)],
+                .initial_direct_ns = pilot[@backingInt(Path.direct)],
+                .initial_staged_ns = if (staged != null) pilot[@backingInt(Path.pinned)] else null,
                 .cpu_samples = counts[@backingInt(Path.cpu)],
                 .direct_samples = counts[@backingInt(Path.direct)],
                 .staged_samples = counts[@backingInt(Path.pinned)],

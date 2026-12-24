@@ -76,7 +76,11 @@ def validate_case(row, case, rep, balanced=False):
                 "missing or inconsistent automatic selection")
         # Older snapshots recorded only the winning GPU time. Check both
         # routes when the runner reports independent transfer measurements.
-        if "direct_ns" in d or "staged_ns" in d:
+        fields = ("cpu_samples", "direct_samples", "staged_samples")
+        initial = ("initial_cpu_ns", "initial_direct_ns", "initial_staged_ns")
+        has_pilot = any(key in d for key in initial)
+        has_counts = has_pilot or any(key in d for key in fields)
+        if "direct_ns" in d or "staged_ns" in d or has_counts:
             size = 4 * m * (k + n)
             eligible = size <= 1 << 20
             direct, staged = d.get("direct_ns"), d.get("staged_ns")
@@ -85,13 +89,19 @@ def validate_case(row, case, rep, balanced=False):
                     and ((type(staged) is int and staged > 0) if eligible else staged is None)
                     and d["cuda_ns"] == (min(direct, staged) if eligible else direct),
                     "inconsistent CUDA transfer calibration")
-            fields = ("cpu_samples", "direct_samples", "staged_samples")
-            if any(key in d for key in fields):
-                for key in fields:
+            if has_counts:
+                require(not has_pilot or all(key in d for key in initial), "missing initial timing")
+                cap = 2047 if has_pilot else 1023
+                for key, pilot_key in zip(fields, initial):
                     count = d.get(key)
                     disabled = key == "staged_samples" and not eligible
-                    require(type(count) is int and (count == 0 if disabled else 27 <= count <= 1023),
+                    require(type(count) is int and (count == 0 if disabled else 27 <= count <= cap),
                             "invalid calibration sample count")
+                    if has_pilot:
+                        time = pilot_key.removeprefix("initial_")
+                        pilot = d[pilot_key]
+                        require((pilot is None if disabled else type(pilot) is int and pilot > 0)
+                                and (count > 27 or pilot == d[time]), "inconsistent initial timing")
     if kind == "large":
         t = row["tuning"]
         times = t["median_ns"][:t["count"]]

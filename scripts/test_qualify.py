@@ -42,6 +42,16 @@ class Matrix(unittest.TestCase):
                             dict(cpu_samples=26), dict(direct_samples=1024), dict(staged_samples=1)):
                 with self.assertRaises(ValueError):
                     qualify.validate_case(row | dict(decision=d | invalid), case, 0)
+            d.update(initial_cpu_ns=1, initial_direct_ns=5, initial_staged_ns=d["staged_ns"],
+                     direct_samples=2047)
+            qualify.validate_case(row, case, 0)
+            for invalid in (dict(initial_cpu_ns=2), dict(direct_samples=2048),
+                            dict(initial_direct_ns=0), dict(initial_staged_ns=0)):
+                with self.assertRaises(ValueError):
+                    qualify.validate_case(row | dict(decision=d | invalid), case, 0)
+            del d["initial_cpu_ns"]
+            with self.assertRaisesRegex(ValueError, "missing initial timing"):
+                qualify.validate_case(row, case, 0)
 
     def test_balanced_sweep_preserves_samples_and_cannot_replace_standard_data(self):
         case = qualify.CASES[2]

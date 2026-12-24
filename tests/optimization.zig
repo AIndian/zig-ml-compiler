@@ -127,15 +127,18 @@ test "confirmation is bounded, optional, and part of the decision cache key" {
     try runner.init(std.testing.io, &api, &params, &x, &cache, .{ .confirmation_ns = 0 });
     const pilot = runner.decision;
     try expect(pilot.cpu_samples == 27 and pilot.direct_samples == 27 and pilot.staged_samples == 27);
+    try expect(pilot.cpu_ns == pilot.initial_cpu_ns and pilot.direct_ns == pilot.initial_direct_ns);
+    try expect(pilot.staged_ns == pilot.initial_staged_ns);
     runner.deinit();
     try runner.init(std.testing.io, &api, &params, null, &cache, .{});
     try expect(!runner.decision.cache_hit and cache.key == null);
     runner.deinit();
     try runner.init(std.testing.io, &api, &params, &x, &cache, .{ .pinned_limit = 0 });
     const measured = runner.decision;
-    try expect(measured.cpu_samples >= 27 and measured.cpu_samples <= 1023);
-    try expect(measured.direct_samples >= 27 and measured.direct_samples <= 1023);
-    try expect(measured.staged_samples == 0);
+    try expect(measured.cpu_samples >= 27 and measured.cpu_samples <= 2047);
+    try expect(measured.direct_samples >= 27 and measured.direct_samples <= 2047);
+    try expect(measured.staged_samples == 0 and measured.initial_staged_ns == null);
+    try expect(measured.cpu_samples > 27 or measured.direct_samples > 27);
 }
 
 test "cache hits avoid pinning for faster direct transfers and ties" {
