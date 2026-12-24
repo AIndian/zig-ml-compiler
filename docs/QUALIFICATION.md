@@ -83,6 +83,12 @@ The [collector](../benchmarks/qualify.py) verifies the complete workload and sam
 
 The automatic selector uses separate calibration inputs. Its warm median must be within 10% of the faster eligible host path in at least 90% of held-out trials and at least 90% of shapes by median ratio. The tuned resident path must reach 90% of direct throughput on both large products. `--enforce` exits nonzero on a miss while retaining completed measurements. The summary also reports the standalone speed of the chosen backend. That diagnostic can help distinguish a poor decision from a slow automatic call. Only measured automatic latency counts toward the dispatch requirement. The [December 23 run](../benchmarks/MATRIX.md) passed the shape and throughput checks but fell short by three individual trials. Resolve correctness failures and investigate slowdowns against the previous revision separately.
 
+### Investigating timing order
+
+For a supplementary run, use `python -B benchmarks/qualify.py diagnostic.json --processes 5 --balanced`. This changes only the batch sweep. Each mode runs ten blocks of 100 measured calls. The five rotations and their reversals place each mode in every position twice. Each block uses 20 warmups and verifies its final result. The 200 warmups per mode and the extra transitions can both affect timing. Avoid attributing differences to order alone.
+
+Replay with `python -B benchmarks/qualify.py diagnostic.json --summarize`. The collector checks the recorded order in every process and applies the same numeric thresholds. The GPU workflow accepts only standard runs for release. Preserve both sets of measurements when diagnosing an issue.
+
 ## Recovery and rollback
 
 Run both [recovery drills](RECOVERY.md). The [recovery worker](../src/recovery.zig) verifies a real CUDA prediction. In default mode it simulates a fault. On a second request its local CUDA function table waits for genuine completion and injects context-loss status 709 only after a successful wait. It checks that the failed request cannot expose its output or be reused, reports a structured diagnostic and exits with code 75. No GPU reset occurs. An actual CUDA error during this drill is a failure.

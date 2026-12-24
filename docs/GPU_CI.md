@@ -20,7 +20,7 @@ Enable each variable only for a provisioned platform. Set it to `false` or remov
 
 In **Actions → Nightly CUDA checks → Run workflow**, choose `main` and leave `full_day` unchecked for the first run. A nightly or manual smoke job has 45 minutes for setup and validation. It runs Python tests, GPU-enabled Zig tests in debug and fast mode, a three-second Compute Sanitizer pass, simulated and private-context recovery drills, and a 60-second CPU and CUDA test with six checkpoints.
 
-Select `performance` on a dedicated machine to run the [22-case matrix](QUALIFICATION.md#performance-qualification) after recovery and stress. The workflow checks its revision and fails if either performance threshold is missed. This option is off for regular nightly smoke checks.
+Select `performance` on a dedicated machine to run the [22-case matrix](QUALIFICATION.md#performance-qualification) after recovery and stress. The workflow checks the revision, requires the standard timing protocol and fails if any performance threshold is missed. It rejects the optional balanced diagnostic. This option is off for regular nightly smoke checks.
 
 For a release candidate select `full_day`. The same checks run with one continuous 86,400-second workload in place of the smoke test. Reserve 26 hours per platform. Windows and Linux jobs run one at a time, since a WSL2 guest can share its host's GPU. Each enabled platform must pass independently. Do not time performance benchmarks alongside the stress test.
 

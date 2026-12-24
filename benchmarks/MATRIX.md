@@ -2,7 +2,9 @@
 
 December 23, 2026 · [Initial implementation](https://github.com/AIndian/zig-ml-compiler/tree/810b784) · [Revised calibration](https://github.com/AIndian/zig-ml-compiler/tree/80f8a17) · [Qualification guide](../docs/QUALIFICATION.md) · [Earlier stress and performance report](V10.md)
 
-**Release on hold.** The [revised build](v1.0-matrix.json) met the latency target for all 15 shape medians. It passed 65 of 75 individual trials, three short of the 68 needed. Both large GPU products exceeded the 90% throughput target. A [repeat on one logical CPU](v1.0-matrix-pinned.json) passed 70/75 trials. Each full matrix measured 520,000 calls across five processes and verified 384,800,840 output elements at the ends of the timed runs.
+**Release on hold.** The [revised build](v1.0-matrix.json) met the latency target for all 15 shape medians. It passed 65 of 75 individual trials, three short of the 68 needed. Both large GPU products exceeded the 90% throughput target. A [repeat on one logical CPU](v1.0-matrix-pinned.json) passed 70/75 trials. A [separate diagnostic](v1.0-matrix-balanced.json) varied the measurement order and passed 74/75.
+
+The four runs recorded **2,080,000 timed calls** in total. Each run used five processes and 520,000 timed calls. The three standard runs each verified 384,800,840 output elements at the ends of the timed blocks. The diagnostic verified 591,037,640 because it checked more block endings. All numerical checks passed.
 
 | Check | Original | Revised | Requirement |
 | --- | ---: | ---: | ---: |
@@ -32,6 +34,22 @@ All ten revised misses came from differences between the automatic path and a se
 The [affinity experiment](v1.0-matrix-pinned.json) ran the same executable under the same thresholds. Only the collector and its children were restricted to logical CPU 4. All 15 shapes passed, and 70 of 75 individual trials passed. The large products reached 101.65% and 99.95% of direct throughput. The five failures included four CPU selections. A single repeat on a shared desktop cannot establish that affinity fixes the problem. The normal scheduling result remains the release decision.
 
 Two shapes show a consistent order effect. At batch 256 with width 128 and batch 16 with width 512, both paths used CPU. In all 20 comparisons across these two revised runs, whichever CPU path ran first was slower. That explains why the apparent slowdown reverses sign when mode order changes. It does not identify the underlying cause.
+
+### Balanced timing diagnostic
+
+[Revision 7115258](https://github.com/AIndian/zig-ml-compiler/commit/7115258) added an optional [balanced sweep](../docs/QUALIFICATION.md#investigating-timing-order). It retained the selector, input data, sample count and numeric targets. It used normal Windows scheduling and ten blocks per sweep mode. Each mode appeared in every position twice. Each block started with 20 warmups, so warmup work increased tenfold. The extra warmups and more frequent switches prevent attributing the change to order alone.
+
+| Run | Two affected shapes | All sweep trials | Width 1024 vs direct | Width 4096 vs direct |
+| --- | ---: | ---: | ---: | ---: |
+| Standard, normal scheduling | 6/10 | 65/75 | 100.67% | 100.90% |
+| Standard, logical CPU 4 | 6/10 | 70/75 | 101.65% | 99.95% |
+| Balanced, normal scheduling | 10/10 | 74/75 | 101.51% | 100.08% |
+
+The diagnostic met all 15 shape targets. For the two affected shapes, the first CPU path was slower in 58 of 100 block pairs, faster in 32 and tied in 10. The median first-to-second ratio was 1.004. Across the ten process comparisons for these shapes, the automatic path ranged from 7.7% faster to 7.5% slower than the faster explicit path.
+
+The one missed trial was batch 4 at width 512 in the first process. Calibration measured CPU at 73.5 µs and CUDA at 96.6 µs, so it cached a CPU decision. On the held-out data, automatic and explicit CPU each took 71.7 µs while the host GPU took 31.55 µs. The other four processes chose CUDA and met the target. Before release, repeat this case under controlled device load and check how long a cached decision remains representative.
+
+Run `python -B benchmarks/qualify.py fresh-diagnostic.json --balanced --processes 5` to collect a new diagnostic. Replay this one with `python -B benchmarks/qualify.py benchmarks/v1.0-matrix-balanced.json --summarize`. The release workflow rejects diagnostic data. The tables below use standard runs with normal scheduling.
 
 ## Batch sweep
 
@@ -102,7 +120,7 @@ Opening CUDA took a median 50.60 ms in the revised build. The peak process worki
 
 ## Test results
 
-On `80f8a17` the Windows CPU tests passed 32/32 in both debug and fast builds. CUDA builds passed 50/50 in each mode on Windows and Ubuntu under WSL2. Linux also passed the 22-case smoke test. All 28 Python tests passed in both environments, including two added after timing. The [boundary test](../scripts/test_qualify.py) checks that 68/75 passes and 67/75 fails even if every shape median and every backend choice is within target. A three-second Windows Compute Sanitizer run on `810b784` recorded zero errors and zero leaked bytes.
+On `80f8a17` and `7115258` the Windows CPU tests passed 32/32 in both debug and fast builds. CUDA builds passed 50/50 in each mode on Windows and Ubuntu under WSL2. Both systems passed the 22-case smoke test and all 29 Python tests on `7115258`. The [boundary test](../scripts/test_qualify.py) checks that 68/75 passes and 67/75 fails even if every shape median and every backend choice is within target. A three-second Windows Compute Sanitizer run on `810b784` recorded zero errors and zero leaked bytes.
 
 The [one-minute Windows run](v1.0-windows-current.jsonl) on `80f8a17` verified 362,785 CPU and 725,570 GPU predictions with no fallback or outstanding tracked bytes. The peak working set grew by 303,104 bytes after warmup. The private-context drill also passed again on [Windows](v1.0-context-after.json) and [Linux](v1.0-linux-context-after.json).
 

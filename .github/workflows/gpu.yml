@@ -137,6 +137,8 @@ jobs:
           data = json.loads((root / "matrix.json").read_bytes())
           if data["metadata"]["revision"] != os.environ["GITHUB_SHA"]:
               sys.exit("Wrong checkout in matrix.json")
+          if data["metadata"].get("balanced") is not False:
+              sys.exit("Release checks require the standard timing protocol")
           PYTHON
           ${{ env.PY }} -B benchmarks/qualify.py "${EVIDENCE}/matrix.json" --summarize --enforce | tee "${EVIDENCE}/performance.txt"
       - name: Preserve available diagnostics
