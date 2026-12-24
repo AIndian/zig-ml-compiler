@@ -20,9 +20,9 @@ Enable each variable only for a provisioned platform. Set it to `false` or remov
 
 In **Actions → Nightly CUDA checks → Run workflow**, choose `main` and leave `full_day` unchecked for the first run. A nightly or manual smoke job has 45 minutes for setup and validation. It runs Python tests, GPU-enabled Zig tests in debug and fast mode, a three-second Compute Sanitizer pass, simulated and private-context recovery drills, and a 60-second CPU and CUDA test with six checkpoints.
 
-Select `performance` on a dedicated machine to run the [22-case matrix](QUALIFICATION.md#performance-qualification) after recovery and stress. The workflow checks the revision and requires standard timing, normal scheduling on every worker, 70 of 75 individual latency trials, 14 of 15 shape medians and both large GPU throughput targets. It rejects the optional balanced diagnostic. This option is off for regular nightly smoke checks.
+Select `performance` on a dedicated machine to run the [22-case matrix](QUALIFICATION.md#performance-qualification) three times in succession after recovery and stress. This gives the smoke job a 90-minute timeout. Every run needs standard timing, normal scheduling on all five workers, at least 70 of 75 latency trials, 14 of 15 shape medians and both large GPU throughput targets. The [repeatability check](../benchmarks/check_streak.py) verifies the triggering revision and matching environment and rejects reused trial samples. This option is off for regular nightly smoke checks.
 
-For a release candidate select `full_day`. The same checks run with one continuous 86,400-second workload in place of the smoke test. Reserve 26 hours per platform. Windows and Linux jobs run one at a time, since a WSL2 guest can share its host's GPU. Each enabled platform must pass independently. Do not time performance benchmarks alongside the stress test.
+For a release candidate select both `full_day` and `performance`. The same checks run with one continuous 86,400-second workload in place of the smoke test. Reserve 26 hours per platform. Windows and Linux jobs run one at a time, since a WSL2 guest can share its host's GPU. Each enabled platform must pass independently. Do not time performance benchmarks alongside the stress test.
 
 The [self-hosted job limit](https://docs.github.com/en/actions/reference/limits) permits the 1,560-minute job timeout. The stress command uses the job timeout without an explicit step timeout. The [GitHub token lifetime](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idtimeout-minutes) can be shorter than a full run. Checkout occurs first. Check artifact delivery on the actual runner before relying on it. No remote publication or authenticated Git operations follow the workload.
 
@@ -35,7 +35,7 @@ Open the run summary and download the artifact named `cuda-<platform>-<run ID>-<
 | `versions.json` | Match the checkout, OS, architecture, Zig, Python, toolkit, sanitizer, GPU model and driver to the intended configuration. |
 | `memcheck.log` | Confirm the sanitizer step passed and reported zero errors and leaked bytes. |
 | `recovery.json` and `context.json` | Check the simulated failure and actual private-context destruction separately, including process replacement and backend selection. |
-| `matrix.json` and `performance.txt` | When performance was selected, recheck all five processes and the direct cuBLASLt and automatic dispatch targets. |
+| `matrix-1.json`, `matrix-2.json`, `matrix-3.json` and `performance.txt` | When performance was selected, recheck all three consecutive runs and require an independent pass in each. |
 | `stress.jsonl` and `summary.json` | Compare the log and recomputed summary. The daily test needs 1,440 checkpoints, a clean exit, zero outstanding tracked allocations and no fallback. |
 
 Run these commands from the recorded checkout with the artifact extracted into `evidence`. Use `py -3.13` on Windows in place of `python3`. Omit `--require-day` only for a smoke run.
@@ -46,6 +46,10 @@ python3 -B scripts/recovery.py evidence/recovery.json --summarize
 python3 -B scripts/recovery.py evidence/context.json --summarize --destroy-context
 ```
 
-With `performance` selected, also run `python3 -B benchmarks/qualify.py evidence/matrix.json --summarize --release`.
+With `performance` selected, also run the following command in Bash.
+
+```sh
+python3 -B benchmarks/check_streak.py --revision "$(git rev-parse HEAD)" evidence/matrix-1.json evidence/matrix-2.json evidence/matrix-3.json
+```
 
 The workflow checks the stress and recovery logs against the triggering SHA and SHA-256 of each built executable. Require successful verification, complete artifacts and green jobs on each claimed platform. If a full run is interrupted or any evidence is missing, retain the failure record and repeat the entire run. The [release criteria](../ROADMAP.md#measurement-and-release-criteria) also require separate performance evidence.

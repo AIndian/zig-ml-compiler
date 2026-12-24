@@ -1,6 +1,6 @@
 # Qualifying a Zig ML build
 
-A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [normal scheduling report](../benchmarks/LATENCY.md) covers the latest latency trials. The [earlier matrix](../benchmarks/MATRIX.md) describes the diagnostic runs. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
+A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [repeatability report](../benchmarks/CONSISTENCY.md) covers the latest latency trials. The [earlier matrix](../benchmarks/MATRIX.md) describes the diagnostic runs. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
 
 ## Tested configurations
 
@@ -72,11 +72,13 @@ Before each group, the worker fills output buffers with NaNs to catch partial wr
 
 Start with `zig build qualify -Dcuda=true -Doptimize=fast -- 0 --smoke` to check the device and all 22 cases. This short run uses two warmups and 50 calls per mode. The evidence collector rejects smoke data.
 
-On an idle machine run these commands from a clean commit with a fresh output path. Use the [latency report](../benchmarks/LATENCY.md) to interpret the results.
+Use a clean checkout, an idle machine with `nvidia-smi` available and a fresh file for each run. Collect three standard matrices in sequence and verify them together. See the [repeatability report](../benchmarks/CONSISTENCY.md) for the measured results.
 
 ```sh
-python -B benchmarks/qualify.py matrix.json --processes 5 --release
-python -B benchmarks/qualify.py matrix.json --summarize --release
+python -B benchmarks/qualify.py matrix-1.json --processes 5
+python -B benchmarks/qualify.py matrix-2.json --processes 5
+python -B benchmarks/qualify.py matrix-3.json --processes 5
+python -B benchmarks/check_streak.py --revision "$(git rev-parse HEAD)" matrix-1.json matrix-2.json matrix-3.json
 ```
 
 The [collector](../benchmarks/qualify.py) verifies the complete workload and sample counts for each process. Every timing comes from [Zig](../src/qualify.zig). The matrix includes first calls, host and resident requests, queued throughput, automatic dispatch and a direct cuBLASLt control. The largest CPU product receives a single correctness and first-call check per process. The 4,096-square sustained measurements target GPU throughput.
@@ -87,7 +89,9 @@ The selector calibrates on separate inputs. For each shape and process, divide t
 - Resident throughput must reach 90% of tuned direct cuBLASLt on each of the two large products.
 - Every worker must use the standard timing protocol and normal scheduling. At launch the collector reads the worker’s CPU affinity and priority. Windows needs a process mask matching the system mask and the normal priority class. Linux needs access to all online logical CPUs, the default scheduling policy and nice value zero. A restricted CPU set or missing record prevents qualification. The collector never changes these settings.
 
-The collector saves complete measurements before returning nonzero on a miss. The standalone speed of the chosen backend helps diagnose selection errors. Only actual automatic latency counts. The historical `--enforce` option retains the earlier 90% individual threshold for replaying [older evidence](../benchmarks/MATRIX.md). Older records without scheduling data cannot satisfy `--release`.
+The [repeatability check](../benchmarks/check_streak.py) applies `--release` to each supplied file. It requires at least three five-process runs with matching revision, OS, CPU, CUDA versions, GPU description, Zig build and scheduling. It rejects duplicate JSON keys and repeated sets of CPU, host and automatic samples, including reordered copies. A single failed run fails the entire check. The audit cannot detect omitted files, so retain all attempts and use the [GPU workflow](GPU_CI.md) to collect them together.
+
+For a single diagnostic run, append `--release` to the collection command or run `python -B benchmarks/qualify.py matrix-1.json --summarize --release`. The collector saves complete measurements before returning nonzero on a miss. The standalone speed of the chosen backend helps diagnose selection errors. Only actual automatic latency counts. The historical `--enforce` option retains the earlier 90% individual threshold for replaying [older evidence](../benchmarks/MATRIX.md). Older records without scheduling data cannot satisfy `--release`.
 
 ### Investigating timing order
 

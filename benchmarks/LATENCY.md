@@ -1,5 +1,7 @@
 # v1.0 latency under normal scheduling
 
+> This report predates the [three consecutive passing runs](CONSISTENCY.md) with prepared CPU weights.
+
 December 24, 2026 · [Tested build](https://github.com/AIndian/zig-ml-compiler/tree/f6d7c85) · [Release procedure](../docs/QUALIFICATION.md#performance-qualification) · [December 23 results](MATRIX.md)
 
 **Two of three runs met the 70/75 requirement.** The latest build scored **70/75, 69/75 and 74/75** under normal scheduling. All three passed the shape and large GPU throughput checks. In total, 213 of 225 trials met the latency target (94.7%). Each run stands on its own. The second run remains a miss.

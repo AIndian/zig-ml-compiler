@@ -3,9 +3,9 @@
 A Zig compiler for dense neural networks on CPUs and NVIDIA GPUs. The v1.0
 development build tests 22 workloads, exercises private CUDA context loss,
 and verifies signed packages during rollback. On a Ryzen 7 9800X3D and
-RTX 5090, [automatic dispatch](benchmarks/LATENCY.md) passed **70/75,
-69/75 and 74/75** latency trials under normal scheduling. Two of three runs
-met the 70/75 requirement. All three met both GPU throughput targets.
+RTX 5090, [automatic dispatch](benchmarks/CONSISTENCY.md) passed **74/75,
+74/75 and 71/75** latency trials under normal scheduling. All three
+consecutive runs met the 70/75 requirement and both GPU throughput targets.
 **Production release is on hold.** The [full-day run](benchmarks/V10.md#full-day-stress-test)
 covered an earlier build.
 
@@ -25,7 +25,7 @@ Both paths use the same shape checks, fusion rules and memory planner.
 - [Deployment guide](docs/DEPLOY.md) covers supported ONNX files, resource limits, C ABI v1 and Zig usage.
 - [Qualification guide](docs/QUALIFICATION.md) covers the test matrix, full-day stress test, memory limits and worker restart.
 - [Packaging and rollback](docs/PACKAGING.md) explains archive creation, signing, verification and restoring an earlier build.
-- [Normal scheduling results](benchmarks/LATENCY.md) compare small CPU batches and CUDA host transfers against the 70/75 target.
+- [Repeated latency qualification](benchmarks/CONSISTENCY.md) compares three consecutive CPU and GPU runs with the [earlier measurements](benchmarks/LATENCY.md).
 - [Release performance matrix](benchmarks/MATRIX.md) measures CPU and GPU inference, automatic selection and tuned cuBLASLt throughput.
 - [CUDA recovery drills](docs/RECOVERY.md) cover simulated faults, real private-context destruction and process replacement.
 - [GPU runner setup](docs/GPU_CI.md) explains scheduled tests and manual full-day and performance checks on Windows and Linux.
