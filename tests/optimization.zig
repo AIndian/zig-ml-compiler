@@ -187,6 +187,42 @@ test "confirmation is bounded, optional, and part of the decision cache key" {
     try expect(measured.cpu_samples > 27 or measured.direct_samples > 27);
 }
 
+test "a slower confirmed leader rechecks both stale challengers within the shared budget" {
+    // Exercise the real prediction paths with a deterministic calibration
+    // clock. Three rotations of 15 calls per path read the clock twice per
+    // call. The CPU leads initially. Both CUDA paths then appear to beat it.
+    const Timer = struct {
+        reads: usize = 0,
+        ns: i96 = 0,
+
+        fn now(ctx: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const pilot = [_]i96{ 10, 20, 18 }; // CPU, staged, direct
+            const block = self.reads / (15 * 2);
+            self.ns += if (block < 9) pilot[(block + block / 3) % 3] else 32;
+            self.reads += 1;
+            return .fromNanoseconds(self.ns);
+        }
+    };
+    var timer: Timer = .{};
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Timer.now;
+    var api = try cuda.Api.open();
+    defer api.close();
+    const Auto = cuda.Auto(Model);
+    var cache: Auto.Cache = .{};
+    var runner: Auto = .{};
+    defer runner.deinit();
+    try runner.init(.{ .userdata = &timer, .vtable = &vtable }, &api, &params, &x, &cache, .{ .confirmation_ns = 32000 });
+    const d = runner.decision;
+    try expect(d.initial_cpu_ns == 10 and d.initial_staged_ns == 20 and d.initial_direct_ns == 18);
+    try expect(d.cpu_ns == 32 and d.direct_ns == 32 and d.staged_ns == 32);
+    // The reserve is 4,000 ns. Each challenger gets 2,000 ns and
+    // completes 32 calls with two 32 ns clock ticks per call.
+    try expect(d.direct_samples == 27 + 32 and d.staged_samples == 27 + 32);
+    try expect(d.device == .cpu and d.reason == .measured);
+}
+
 test "graph support and replay policy participate in calibration cache validity" {
     var api = try cuda.Api.open();
     defer api.close();
