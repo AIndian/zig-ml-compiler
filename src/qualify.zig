@@ -9,13 +9,13 @@ const alloc = std.heap.page_allocator;
 const samples = 1000;
 const warmups = 20;
 const Kind = enum { tiny, sweep, large, demo, three_layer, residual };
-const Case = struct {
+pub const Case = struct {
     kind: Kind,
     m: usize,
     k: usize,
     n: usize,
 
-    fn model(comptime s: Case) type {
+    pub fn model(comptime s: Case) type {
         const input = ml.Shape{ .rows = s.m, .cols = s.k };
         const layer = [_]ml.Op{ .{ .matmul = .{ .rows = s.k, .cols = s.n } }, .{ .bias = s.n }, .relu };
         return switch (s.kind) {
@@ -64,7 +64,7 @@ fn fill(input: []f32, offset: usize) void {
 // Generate exact answers outside the timer, independently of the compiler.
 // Dense products use the integer periodic oracle. Three layers use small
 // integer weights, so each intermediate is still exactly representable.
-fn fixture(comptime s: Case, input: []f32, params: []f32, expected: []f32) void {
+pub fn fixture(comptime s: Case, input: []f32, params: []f32, expected: []f32) void {
     if (s.kind == .demo) {
         @memcpy(input, &[_]f32{ 1, 2, -2, 1 });
         @memcpy(params, &[_]f32{ 1, -1, 1, 0, 1, 2, 1, 0, -1, 2, -1, 1, 0.5 });

@@ -121,6 +121,7 @@ fn elapsed(io: std.Io, start: std.Io.Timestamp) u64 {
 
 const Totals = struct {
     rounds: u64 = 0,
+    replays: u64 = 0,
     cpu_ns: u64 = 0,
     cuda_event_ns: u64 = 0,
     concurrent_wall_ns: u64 = 0,
@@ -175,6 +176,9 @@ const Case = struct {
             req.* = try self.gpu.request(&self.diagnostics[i]);
             ready += 1;
         }
+        // Keep one ordinary stream as a control. Capture after both requests
+        // are owned so a capture failure follows the same teardown path.
+        try self.requests[1].enableReplay();
     }
 
     fn deinit(self: *Case, alloc: std.mem.Allocator) void {
@@ -209,6 +213,7 @@ const Case = struct {
         for (&self.requests, 0..) |*req, i| {
             if (!std.mem.eql(f32, self.gpu_y[i], self.examples[(first + i) % 4].expected)) return error.CudaMismatch;
             t.cuda_event_ns += try req.elapsedNs();
+            t.replays += @intFromBool(req.replay_enabled);
         }
         t.rounds += 1;
         t.checked += self.plan.output_len * 3;
@@ -256,6 +261,7 @@ const Run = struct {
             .precision = "fp32",
             .cpu_per_round = 1,
             .cuda_per_round = 2,
+            .replay_per_round = 1,
             .selection = "explicit",
             .limit_per_backend = limit,
             .host_bytes = self.host_peak,

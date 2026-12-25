@@ -44,6 +44,24 @@ class Evidence(unittest.TestCase):
             with self.subTest(i=i), self.assertRaises(ValueError):
                 self.verify(rows[:i] + rows[i+1:])
 
+    def test_replay_must_be_present_on_every_shape_at_every_checkpoint(self):
+        rows = list(sample())
+        self.assertEqual(self.verify(rows)["replay_requests"], 0)
+        rows[0]["replay"] = True
+        with self.assertRaisesRegex(ValueError, "policy"):
+            self.verify(rows)
+        rows[1]["replay_per_round"] = 1
+        for row in rows[2:4]:
+            for t in row["totals"]:
+                t["replays"] = t["rounds"]
+        self.assertEqual(self.verify(rows)["replay_requests"], 15)
+        rows[2]["totals"][-1]["replays"] -= 1
+        with self.assertRaisesRegex(ValueError, "one CUDA replay"):
+            self.verify(rows)
+        del rows[0]["replay"], rows[1]["replay_per_round"]
+        with self.assertRaisesRegex(ValueError, "missing CUDA replay policy"):
+            self.verify(rows)
+
     def test_integrity(self):
         for index, field, value in [
             (1, "selection", "auto"), (2, "elapsed_ns", 1), (3, "rounds", 10),

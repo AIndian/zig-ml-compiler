@@ -16,6 +16,7 @@ else:
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
 try:
     import compare_tails
+    import replay_pairs
 finally:
     sys.path.pop(0)
 
@@ -72,3 +73,25 @@ class CompareTails(unittest.TestCase):
             with patch.object(sys, "argv", command + ["--enforce"]), self.assertRaises(SystemExit) as exit_:
                 compare_tails.main()
             self.assertEqual(exit_.exception.code, 1)
+
+    def test_alternating_pairs_keep_group_sizes_and_require_both_paths(self):
+        rows = []
+        for kind, m, k, mode in [("sweep", 1, 128, "queued"), ("sweep", 16, 128, "queued"),
+                                 ("sweep", 64, 128, "host"), ("sweep", 64, 2048, "resident"),
+                                 ("residual", 16, 128, "host"), ("residual", 16, 128, "resident")]:
+            group = 50 if mode == "queued" else 1
+            for i in range(40):
+                pair, position = divmod(i, 2)
+                replay = (pair + position) % 2 == 1
+                timing = [group * (1000 if replay else 2000)] * (1000 // group)
+                rows.append(dict(case=dict(kind=kind, m=m, k=k, n=k), gpu={}, mode=mode,
+                                 warmups=20, checked=m*k, pair=pair, position=position,
+                                 replay=replay, calls_per_sample=group, wall_ns=timing, event_ns=timing))
+        with redirect_stdout(StringIO()) as text:
+            replay_pairs.summarize(rows)
+        self.assertIn("queued | p95 | 2.000 1.000 | 2.000 1.000 | 20/20", text.getvalue())
+        rows[2]["replay"] = False
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "wrong pair order"):
+            replay_pairs.summarize(rows)
+        with self.assertRaisesRegex(ValueError, "complete pairs"):
+            replay_pairs.summarize(rows[:-1])

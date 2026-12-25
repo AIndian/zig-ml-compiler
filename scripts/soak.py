@@ -48,7 +48,7 @@ def peak_bytes(child):
     return None
 
 
-def check_setup(record, duration, interval):
+def check_setup(record, duration, interval, replay):
     require(record["event"] == "ready" and record["seconds"] == duration
             and record["interval"] == interval, "worker configuration mismatch")
     require([(s["m"], s["k"], s["n"], s["residual"]) for s in record["shapes"]] == SHAPES,
@@ -56,6 +56,11 @@ def check_setup(record, duration, interval):
     require((record["cpu_per_round"], record["cuda_per_round"], record["warmups"],
              record["selection"], record["precision"]) == (1, 2, 20, "explicit", "fp32"),
             "incorrect workload")
+    if replay:
+        require(type(record.get("replay_per_round")) is int and record["replay_per_round"] == 1,
+                "unexpected CUDA replay policy")
+    else:
+        require("replay_per_round" not in record, "unexpected CUDA replay policy")
     require(record["limit_per_backend"] == LIMIT and 0 < record["host_bytes"] <= LIMIT
             and 0 < record["device_bytes"] <= LIMIT, "explicit memory limit exceeded")
     require(0 < record["peak_rss"] <= RSS_LIMIT, "invalid process high-water mark")
@@ -74,6 +79,11 @@ def check_progress(row, ready, previous):
     elements = 0
     for i, (entry, (m, _, n, _)) in enumerate(zip(row["totals"], SHAPES, strict=True)):
         require(entry["rounds"] * len(SHAPES) == row["rounds"], "unbalanced shapes")
+        if ready.get("replay_per_round") == 1:
+            require(type(entry.get("replays")) is int and entry["replays"] == entry["rounds"],
+                    "expected one CUDA replay per round")
+        else:
+            require("replays" not in entry, "missing CUDA replay policy")
         require(entry["checked"] == entry["rounds"] * m * n * 3, "wrong output count")
         elements += entry["checked"]
         for field in ("cpu_ns", "cuda_event_ns", "concurrent_wall_ns"):
@@ -100,7 +110,10 @@ def verify(path, require_day=False):
     require(meta["event"] == "start" and 1 <= seconds <= DAY and 1 <= meta["interval"] <= min(300, seconds),
             "invalid run metadata")
     require(not require_day or seconds == DAY, "a full day is required")
-    check_setup(ready, seconds, meta["interval"])
+    # Original stress records used two ordinary streams.
+    replay = meta.get("replay", False)
+    require(type(replay) is bool, "invalid replay metadata")
+    check_setup(ready, seconds, meta["interval"], replay)
     require(len(updates) == (seconds + meta["interval"] - 1) // meta["interval"],
             "wrong checkpoint count")
     prev = {"elapsed_ns": 0, "rounds": 0}
@@ -118,6 +131,7 @@ def verify(path, require_day=False):
     return dict(revision=meta["revision"], passed=True, full_day=seconds == DAY,
                 seconds=round(end["elapsed_ns"] / 1e9, 4), checkpoints=len(updates),
                 cpu_requests=end["rounds"], gpu_requests=end["rounds"] * 2,
+                replay_requests=end["rounds"] if replay else 0,
                 checked=end["checked"], host_bytes=ready["host_bytes"],
                 device_bytes=ready["device_bytes"], peak_rss=status["peak_rss"],
                 warmed_rss_growth=status["peak_rss"] - ready["peak_rss"])
@@ -138,7 +152,7 @@ def run(args):
 
         digest = hashlib.sha256(worker.read_bytes()).hexdigest()
         record(dict(event="start", seconds=seconds, interval=interval, revision=revision,
-                    worker_sha256=digest, os=platform.platform(),
+                    worker_sha256=digest, os=platform.platform(), replay=True,
                     rss_limit=RSS_LIMIT, growth_limit=RSS_GROWTH))
         first = time.monotonic_ns()
         flags = subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
@@ -164,7 +178,7 @@ def run(args):
                     record(row)
                     require(end is None, "data after completion")
                     if ready is None:
-                        check_setup(row, seconds, interval)
+                        check_setup(row, seconds, interval, replay=True)
                         ready = row
                     elif row["event"] == "progress":
                         check_progress(row, ready, prev)
