@@ -15,6 +15,19 @@ pub const DeviceBuffer = struct {
 pub fn Request(comptime Model: type) type {
     return struct {
         const Self = @This();
+        const Transfers = struct {
+            input: []const f32,
+            output: []f32,
+        };
+        const BoundGraph = struct {
+            buffers: Transfers,
+            exec: *anyopaque,
+
+            fn matches(self: BoundGraph, input: []const f32, output: []f32) bool {
+                // Lengths have already been checked against the model.
+                return self.buffers.input.ptr == input.ptr and self.buffers.output.ptr == output.ptr;
+            }
+        };
         model: *const Model,
         api: *const abi.Api,
         diagnostic: *ctx.Diagnostic,
@@ -27,6 +40,8 @@ pub fn Request(comptime Model: type) type {
         cast_buffer: Handle = null,
         workspace: Handle = null,
         graph_exec: Handle = null,
+        replay_enabled: bool = false,
+        bound_graph: ?BoundGraph = null,
         buffer_bytes: usize,
         state: enum { idle, recording, completed, failed } = .idle,
         input_ready: bool = false,
@@ -58,6 +73,7 @@ pub fn Request(comptime Model: type) type {
         pub fn deinit(self: *Self) void {
             const api = self.api;
             if (self.stream) |s| _ = api.cudaStreamSynchronize(s);
+            self.unbindTransfers();
             if (self.graph_exec) |exec| _ = api.graphs.?.cudaGraphExecDestroy(exec);
             for ([_]Handle{ self.cast_buffer, self.workspace, self.scratch, self.output, self.input }) |ptr| {
                 if (ptr) |p| _ = api.cudaFree(p);
@@ -142,8 +158,13 @@ pub fn Request(comptime Model: type) type {
                 return error.BufferSizeMismatch;
             self.diagnostic.* = .{ .device = self.model.info.device, .operation = "runSync" };
             self.state = .recording;
-            try self.enqueueHost(input, output); // drains on submission failure
             errdefer self.abort();
+            if (self.bound_graph != null and self.bound_graph.?.matches(input, output)) {
+                self.diagnostic.operation = "replayTransfers";
+                try self.diagnostic.runtime(self.api.graphs.?.cudaGraphLaunch(self.bound_graph.?.exec, self.stream));
+                self.input_ready = true;
+                self.output_ready = true;
+            } else try self.submitHost(input, output);
             self.diagnostic.operation = "cudaStreamSynchronize";
             try self.diagnostic.runtime(self.api.cudaStreamSynchronize(self.stream));
             self.state = .idle;
@@ -155,9 +176,13 @@ pub fn Request(comptime Model: type) type {
             errdefer self.abort();
             if (input.len != self.model.plan.input_len or output.len != self.model.plan.output_len)
                 return error.BufferSizeMismatch;
+            try self.submitHost(input, output);
+        }
+
+        fn submitHost(self: *Self, input: []const f32, output: []f32) !void {
             try self.copy(self.input, input.ptr, input.len, abi.cudaMemcpyHostToDevice);
             self.input_ready = true;
-            try self.dispatch(self.input, self.output);
+            try self.dispatchOwned();
             try self.copy(output.ptr, self.output, output.len, abi.cudaMemcpyDeviceToHost);
             self.output_ready = true;
         }
@@ -167,8 +192,48 @@ pub fn Request(comptime Model: type) type {
             if (self.state != .recording) return error.NotRecording;
             errdefer self.abort();
             if (!self.input_ready) return error.InputNotReady;
-            try self.dispatch(self.input, self.output);
+            try self.dispatchOwned();
             self.output_ready = true;
+        }
+
+        // The resident graph only references request-owned device addresses.
+        // Unbound host copies, caller-owned device buffers and events stay outside it.
+        fn dispatchOwned(self: *Self) !void {
+            if (self.replay_enabled) return self.launchGraph();
+            try self.dispatch(self.input, self.output);
+        }
+
+        /// Opt into graph dispatch for enqueue, enqueueHost, run and runSync.
+        /// Prepare once before serving requests. A fresh request may warm up
+        /// with zeros, but still needs a real upload before resident execution.
+        pub fn enableReplay(self: *Self) !void {
+            try self.ready();
+            try self.prepareGraph();
+            self.replay_enabled = true;
+        }
+
+        /// Bind a disjoint pair of page-locked buffers for runSync only.
+        /// The caller must keep them allocated until unbindTransfers or deinit.
+        /// Other addresses still take the ordinary host path.
+        pub fn bindTransfers(self: *Self, input: []const f32, output: []f32) !void {
+            try self.ready();
+            if (!self.replay_enabled) return error.GraphNotCaptured;
+            if (self.bound_graph != null) return error.AlreadyBound;
+            if (input.len != self.model.plan.input_len or output.len != self.model.plan.output_len)
+                return error.BufferSizeMismatch;
+            const x = @intFromPtr(input.ptr);
+            const y = @intFromPtr(output.ptr);
+            if (if (x <= y) y - x < input.len * 4 else x - y < output.len * 4)
+                return error.OverlappingBuffers;
+            const buffers: Transfers = .{ .input = input, .output = output };
+            self.bound_graph = .{ .buffers = buffers, .exec = try self.captureGraph(buffers) };
+        }
+
+        pub fn unbindTransfers(self: *Self) void {
+            if (self.bound_graph) |graph| {
+                _ = self.api.graphs.?.cudaGraphExecDestroy(graph.exec);
+                self.bound_graph = null;
+            }
         }
 
         /// Capture only resident operations, outside a timed group. Uploads
@@ -177,18 +242,37 @@ pub fn Request(comptime Model: type) type {
         pub fn capture(self: *Self) !void {
             try self.ready();
             if (!self.input_ready) return error.InputNotReady;
+            try self.prepareGraph();
+        }
+
+        fn prepareGraph(self: *Self) !void {
             if (self.graph_exec != null) return;
-            const graphs = self.api.graphs orelse return error.CudaGraphsUnavailable;
+            if (self.api.graphs == null) return error.CudaGraphsUnavailable;
             const d = self.diagnostic;
             self.state = .idle;
             self.output_ready = false;
             // Force lazy library initialization to finish before capture.
             {
                 errdefer self.abort();
+                if (!self.input_ready) {
+                    d.* = .{ .device = self.model.info.device, .operation = "cudaMemsetAsync" };
+                    try d.runtime(self.api.cudaMemsetAsync(self.input, 0, self.model.plan.input_len * 4, self.stream));
+                }
                 try self.dispatch(self.input, self.output);
                 try d.runtime(self.api.cudaStreamSynchronize(self.stream));
             }
+            self.graph_exec = try self.captureGraph(null);
+        }
 
+        fn recordGraph(self: *Self, buffers: ?Transfers) !void {
+            if (buffers) |b| try self.copy(self.input, b.input.ptr, b.input.len, abi.cudaMemcpyHostToDevice);
+            try self.dispatch(self.input, self.output);
+            if (buffers) |b| try self.copy(b.output.ptr, self.output, b.output.len, abi.cudaMemcpyDeviceToHost);
+        }
+
+        fn captureGraph(self: *Self, buffers: ?Transfers) !*anyopaque {
+            const graphs = self.api.graphs.?;
+            const d = self.diagnostic;
             d.* = .{ .device = self.model.info.device, .operation = "capture" };
             var graph: Handle = null;
             defer if (graph) |g| {
@@ -197,7 +281,7 @@ pub fn Request(comptime Model: type) type {
             try d.runtime(graphs.cudaStreamBeginCapture(self.stream, abi.cudaStreamCaptureModeThreadLocal));
             // A failed dispatch can still produce a partial graph. Always
             // end capture before synchronizing or releasing this stream.
-            self.dispatch(self.input, self.output) catch |err| {
+            self.recordGraph(buffers) catch |err| {
                 _ = graphs.cudaStreamEndCapture(self.stream, &graph);
                 return err;
             };
@@ -209,17 +293,21 @@ pub fn Request(comptime Model: type) type {
                 _ = graphs.cudaGraphExecDestroy(e);
             };
             try d.runtime(graphs.cudaGraphInstantiate(&exec, graph, 0));
-            self.graph_exec = exec orelse return error.InvalidCapture;
+            return exec orelse error.InvalidCapture;
         }
 
         /// Launch the captured sequence once on this request's stream.
         pub fn enqueueReplay(self: *Self) !void {
             if (self.state != .recording) return error.NotRecording;
             errdefer self.abort();
+            try self.launchGraph();
+            self.output_ready = true;
+        }
+
+        fn launchGraph(self: *Self) !void {
             const exec = self.graph_exec orelse return error.GraphNotCaptured;
             self.diagnostic.* = .{ .device = self.model.info.device, .operation = "replay" };
             try self.diagnostic.runtime(self.api.graphs.?.cudaGraphLaunch(exec, self.stream));
-            self.output_ready = true;
         }
 
         /// Use caller-owned, disjoint CUDA allocations. The caller establishes

@@ -14,6 +14,8 @@ pub const Options = struct {
     pinned_limit: usize = 1024 * 1024,
     /// Limit the CPU copy of weights in panel order. Zero keeps row-major weights.
     cpu_pack_limit: usize = 1024 * 1024,
+    /// Reuse a request-local CUDA graph when graph functions are available.
+    replay: bool = true,
     /// Shared additional wall-clock budget, checked between predictions.
     /// Zero keeps just the three initial passes.
     confirmation_ns: u64 = 50 * std.time.ns_per_ms,
@@ -37,6 +39,8 @@ pub const Decision = struct {
     pinned_bytes: usize = 0,
     /// Host bytes used to prepare the CPU candidate, even when CUDA wins.
     cpu_packed_bytes: usize = 0,
+    /// Whether the CUDA candidate used graph dispatch during calibration.
+    replay: bool = false,
 
     pub fn useStaging(self: Decision) bool {
         return self.device == .cuda and (self.staged_ns orelse return false) < self.direct_ns;
@@ -55,7 +59,7 @@ pub fn Auto(comptime Model: type) type {
         const Staging = struct { input: Input, output: Output };
         const Panels = @import("../cpu_panels.zig").Panels(Model);
         const Path = enum { cpu, direct, pinned };
-        const Key = struct { info: ctx.Info, options: Options };
+        const Key = struct { info: ctx.Info, options: Options, replay: bool };
         pub const Cache = struct {
             pub const compiled_model = Model;
             key: ?Key = null,
@@ -97,7 +101,7 @@ pub fn Auto(comptime Model: type) type {
         fn select(self: *Self, io: std.Io, api: *const cuda.Api, sample: ?*const Input, cache: *Cache, options: Options) !void {
             const d = &self.diagnostic;
             const info = try cuda.probe(api, d);
-            const key: Key = .{ .info = info, .options = options };
+            const key: Key = .{ .info = info, .options = options, .replay = options.replay and api.graphs != null };
             const hit = cache.key != null and std.meta.eql(cache.key.?, key);
             if (!hit) cache.clear();
             if (!hit and sample == null) return;
@@ -127,6 +131,7 @@ pub fn Auto(comptime Model: type) type {
 
             self.gpu = try cuda.prepare(api, Model.plan, self.params, .{ .workspace_limit = limit }, d);
             self.request = try self.gpu.?.request(d);
+            if (key.replay) try self.request.?.enableReplay();
             if (@sizeOf(Staging) != 0 and @sizeOf(Staging) <= options.pinned_limit and
                 (!hit or cache.decision.useStaging()))
             {
@@ -134,6 +139,10 @@ pub fn Auto(comptime Model: type) type {
                 d.operation = "cudaMallocHost";
                 try d.runtime(api.cudaMallocHost(&memory, @sizeOf(Staging)));
                 self.staging = @ptrCast(@alignCast(memory orelse return error.DeviceOutOfMemory));
+                if (key.replay) {
+                    const buffers = self.staging.?;
+                    try self.request.?.bindTransfers(&buffers.input, &buffers.output);
+                }
             }
             if (hit) {
                 self.decision = cache.decision;
@@ -141,6 +150,7 @@ pub fn Auto(comptime Model: type) type {
                 return;
             }
             self.decision = try self.calibrate(io, sample.?, options.confirmation_ns);
+            if (self.decision.reason == .measured) self.decision.replay = key.replay;
             if (self.decision.reason == .measured and self.panels != null)
                 self.decision.cpu_packed_bytes = @sizeOf(Panels);
             if (self.decision.cpu_packed_bytes == 0 or self.decision.device != .cpu)
@@ -150,6 +160,7 @@ pub fn Auto(comptime Model: type) type {
             if (self.decision.device == .cpu) {
                 self.releaseCuda();
             } else if (!self.decision.useStaging()) {
+                self.request.?.unbindTransfers();
                 self.freeStaging();
             }
             if (self.decision.reason == .measured)
@@ -239,25 +250,39 @@ pub fn Auto(comptime Model: type) type {
             const cutoff = fastest +| (fastest / 2);
             var contenders: usize = 0;
             for (pilot[0..paths.len]) |ns| contenders += @intFromBool(ns <= cutoff);
-            // Share a single budget between the leader and candidates within
-            // 50%. Even an unchallenged winner needs a useful latency estimate.
-            const share = budget / contenders;
-            if (share > 0) {
+            // If a fast burst slows enough to change the winner, avoid
+            // comparing a stale transfer estimate to a sustained measurement.
+            // Reserve at most one eighth of the same budget for that case.
+            const excluded = paths.len - contenders;
+            const reserve = if (excluded != 0) budget / 8 else 0;
+            const shares = [_]u64{
+                (budget - reserve) / contenders,
+                if (excluded != 0) reserve / excluded else 0,
+            };
+            for (shares, 0..) |share, round| {
+                if (share == 0) continue;
+                const recheck = round == 1;
                 var recent: [127]u64 = undefined;
                 for (paths) |path| {
                     const i = @backingInt(path);
-                    if (pilot[i] > cutoff or pilot[i] > share / initial) continue;
-                    @memcpy(recent[0..initial], &timings[i]);
+                    if ((pilot[i] > cutoff) != recheck or pilot[i] > share / initial) continue;
+                    if (recheck and pilot[i] > std.mem.min(u64, &medians)) continue;
+
+                    // Discard the old burst only for an excluded candidate
+                    // that would now win. One new window suffices to recheck it.
+                    var used: usize = if (recheck) 0 else initial;
+                    if (!recheck) @memcpy(recent[0..initial], &timings[i]);
                     const start = clock.now(io);
-                    while (counts[i] < 2047) {
+                    while (used < (if (recheck) recent.len else @as(usize, 2047))) {
                         const before = clock.now(io);
                         try self.predict(path, sample, scratch, expected, output, staged);
                         const end = clock.now(io);
-                        recent[counts[i] % recent.len] = @intCast(before.durationTo(end).toNanoseconds());
+                        recent[used % recent.len] = @intCast(before.durationTo(end).toNanoseconds());
                         counts[i] += 1;
+                        used += 1;
                         if (start.durationTo(end).toNanoseconds() >= share) break;
                     }
-                    const window = recent[0..@min(counts[i], recent.len)];
+                    const window = recent[0..@min(used, recent.len)];
                     std.mem.sort(u64, window, {}, std.sort.asc(u64));
                     medians[i] = window[window.len / 2];
                 }

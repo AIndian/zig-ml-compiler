@@ -264,6 +264,9 @@ test "caller-owned device buffers, completion and invalid request transitions" {
     try std.testing.expectError(error.NotRecording, req.enqueue());
     try std.testing.expectError(error.NotCompleted, req.elapsedNs());
     try req.run(&.{ 0, 0, 0, 0 }, &y);
+    // The graph refers only to internal buffers. A borrowed pair must
+    // still run at its own addresses after replay has been enabled.
+    try req.enableReplay();
     const src = (try d.allocate(&api, @sizeOf(@TypeOf(input)))).?;
     defer _ = api.cudaFree(src);
     const dst = (try d.allocate(&api, @sizeOf(@TypeOf(y)))).?;

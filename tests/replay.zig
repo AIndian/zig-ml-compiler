@@ -1,9 +1,93 @@
-//! CUDA Graphs integration coverage. The captured work uses device buffers only.
+//! CUDA Graphs integration coverage for resident and bound host buffers.
 const std = @import("std");
 const ml = @import("ml");
 const cuda = ml.cuda;
 const same = std.testing.expectEqualSlices;
 const fails = std.testing.expectError;
+
+test "automatic replay keeps warmup data private and routes only matching transfers" {
+    const Model = ml.compile(.{ .rows = 1, .cols = 2 }, &.{.{ .matmul = .{ .rows = 2, .cols = 2 } }});
+    var api = try cuda.Api.open();
+    defer api.close();
+    var d: cuda.Diagnostic = .{};
+    var model = try cuda.prepare(&api, Model.plan, &.{ 2, 0, 0, 3 }, .{}, &d);
+    defer model.deinit();
+    var memory: ?*anyopaque = null;
+    try d.runtime(api.cudaMallocHost(&memory, 4 * @sizeOf(f32)));
+    defer _ = api.cudaFreeHost(memory);
+    const host: *[4]f32 = @ptrCast(@alignCast(memory.?));
+    const x = host[0..2];
+    const y = host[2..4];
+    var req = try model.request(&d);
+    defer req.deinit();
+    try fails(error.GraphNotCaptured, req.bindTransfers(x, y));
+    try req.enableReplay();
+    try std.testing.expect(!req.input_ready and !req.output_ready);
+    try fails(error.OutputNotReady, req.download(y));
+    try fails(error.InputNotReady, req.capture());
+    try fails(error.BufferSizeMismatch, req.bindTransfers(x[0..1], y));
+    try fails(error.OverlappingBuffers, req.bindTransfers(x, x));
+    try req.bindTransfers(x, y);
+    try fails(error.AlreadyBound, req.bindTransfers(x, y));
+    x.* = .{ 1, 2 };
+    try req.runSync(x, y);
+    try same(f32, &.{ 2, 6 }, y);
+    try fails(error.NotCompleted, req.elapsedNs());
+    x.* = .{ 5, -6 };
+    var other: [2]f32 = undefined;
+    try req.runSync(x, &other);
+    try same(f32, &.{ 10, -18 }, &other);
+    try same(f32, &.{ 2, 6 }, y);
+    try req.runSync(&.{ 7, 8 }, y);
+    try same(f32, &.{ 14, 24 }, y);
+    try req.runSync(x, y);
+    try same(f32, &.{ 10, -18 }, y);
+    try req.begin();
+    try fails(error.RequestBusy, req.enableReplay());
+    try req.enqueueHost(&.{ 3, 4 }, &other);
+    try req.enqueueHost(x, y);
+    try req.finish();
+    _ = try req.elapsedNs();
+    try same(f32, &.{ 6, 12 }, &other);
+    try same(f32, &.{ 10, -18 }, y);
+    try req.begin();
+    try req.enqueue();
+    try req.finish();
+    try req.download(&other);
+    try same(f32, &.{ 10, -18 }, &other);
+    req.unbindTransfers();
+    req.unbindTransfers();
+    try std.testing.expect(req.bound_graph == null);
+    try req.runSync(&.{ 0, 1 }, y);
+    try same(f32, &.{ 0, 3 }, y);
+}
+
+test "a graph submission failure blocks both download and reuse" {
+    const Fault = struct {
+        fn fail(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+            return 709;
+        }
+    };
+    const Model = ml.compile(.{ .rows = 1, .cols = 2 }, &.{.{ .matmul = .{ .rows = 2, .cols = 1 } }});
+    var api = try cuda.Api.open();
+    defer api.close();
+    var d: cuda.Diagnostic = .{};
+    var model = try cuda.prepare(&api, Model.plan, &.{ 1, 3 }, .{}, &d);
+    defer model.deinit();
+    var req = try model.request(&d);
+    defer req.deinit();
+    try req.enableReplay();
+    var y: [1]f32 = undefined;
+    try req.run(&.{ 2, 2 }, &y);
+    try same(f32, &.{8}, &y);
+    api.graphs.?.cudaGraphLaunch = Fault.fail;
+    try fails(error.CudaRuntimeFailure, req.run(&.{ 1, 3 }, &y));
+    try std.testing.expect(d.status == 709);
+    try same(u8, "replay", d.operation);
+    try fails(error.RequestFailed, req.download(&y));
+    try fails(error.RequestFailed, req.runSync(&.{ 1, 3 }, &y));
+    try fails(error.NotCompleted, req.elapsedNs());
+}
 
 test "replay follows new uploads through a residual and input passthrough" {
     var api = try cuda.Api.open();
@@ -92,6 +176,7 @@ test "missing CUDA graph functions leave ordinary dispatch available" {
     defer req.deinit();
     try req.upload(&.{42});
     try fails(error.CudaGraphsUnavailable, req.capture());
+    try fails(error.CudaGraphsUnavailable, req.enableReplay());
     try req.begin();
     try req.enqueue();
     try req.finish();

@@ -99,6 +99,7 @@ pub const Api = struct {
     cudaMallocHost: *const fn (*Handle, usize) callconv(.c) c_int,
     cudaFreeHost: *const fn (Handle) callconv(.c) c_int,
     cudaMemcpyAsync: *const fn (Handle, Input, usize, c_int, Handle) callconv(.c) c_int,
+    cudaMemsetAsync: *const fn (Handle, c_int, usize, Handle) callconv(.c) c_int,
 
     cuModuleLoadData: *const fn (*Handle, Input) callconv(.c) c_int,
     cuModuleGetFunction: *const fn (*Handle, Handle, [*:0]const u8) callconv(.c) c_int,

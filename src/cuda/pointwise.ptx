@@ -30,8 +30,13 @@
     ld.param.u32 %r5, [period];
     setp.eq.u32 %p, %r5, 0;
     @%p bra activate;
+    // A residual has one value per output. Only broadcast bias needs modulo.
+    mov.u64 %d3, %d0;
+    setp.eq.u32 %p, %r5, %r4;
+    @%p bra load_other;
     rem.u32 %r6, %r3, %r5;
     mul.wide.u32 %d3, %r6, 4;
+load_other:
     ld.param.u64 %d4, [other];
     add.u64 %d5, %d4, %d3;
     ld.global.f32 %f1, [%d5];

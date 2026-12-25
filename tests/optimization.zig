@@ -90,7 +90,8 @@ test "calibration rejects a bad intermediate block before it can be hidden by la
         var cache: Auto.Cache = .{};
         var runner: Auto = .{};
         defer runner.deinit();
-        try runner.init(std.testing.io, &local, &params, &x, &cache, .{});
+        // Interpose individual downloads on the non-graph path.
+        try runner.init(std.testing.io, &local, &params, &x, &cache, .{ .replay = false });
         try expect(Fault.downloads == 30);
         try expect(runner.decision.reason == .invalid_output and runner.decision.device == .cpu);
         try expect(cache.key == null and runner.request == null);
@@ -184,6 +185,32 @@ test "confirmation is bounded, optional, and part of the decision cache key" {
     try expect(measured.direct_samples >= 27 and measured.direct_samples <= 2047);
     try expect(measured.staged_samples == 0 and measured.initial_staged_ns == null);
     try expect(measured.cpu_samples > 27 or measured.direct_samples > 27);
+}
+
+test "graph support and replay policy participate in calibration cache validity" {
+    var api = try cuda.Api.open();
+    defer api.close();
+    const Auto = cuda.Auto(Model);
+    var cache: Auto.Cache = .{};
+    var runner: Auto = .{};
+    defer runner.deinit();
+    const io = std.testing.io;
+    try runner.init(io, &api, &params, &x, &cache, .{ .confirmation_ns = 0 });
+    try expect(runner.decision.replay);
+    runner.deinit();
+    var local = api;
+    local.graphs = null;
+    try runner.init(io, &local, &params, null, &cache, .{ .confirmation_ns = 0 });
+    try expect(!runner.decision.cache_hit and cache.key == null);
+    runner.deinit();
+    try runner.init(io, &local, &params, &x, &cache, .{ .confirmation_ns = 0 });
+    try expect(runner.decision.reason == .measured and !runner.decision.replay);
+    runner.deinit();
+    try runner.init(io, &api, &params, null, &cache, .{ .confirmation_ns = 0, .replay = false });
+    try expect(!runner.decision.cache_hit and cache.key == null);
+    runner.deinit();
+    try runner.init(io, &api, &params, &x, &cache, .{ .confirmation_ns = 0, .replay = false });
+    try expect(runner.decision.reason == .measured and !runner.decision.replay);
 }
 
 test "cache hits avoid pinning for faster direct transfers and ties" {
@@ -319,6 +346,7 @@ test "staging is reused, hides failed CUDA output and is freed after a failed re
     defer runner.deinit();
     try runner.init(std.testing.io, &local, &params, null, &cache, .{});
     try expect(runner.staging != null and runner.decision.pinned_bytes == staged_bytes);
+    try expect(runner.decision.replay and runner.request.?.bound_graph != null);
     try expect(Probe.allocations == 1 and Probe.size == staged_bytes);
 
     var scratch: [Model.scratch_len]f32 = undefined;
@@ -353,6 +381,8 @@ test "synchronous requests skip event recording and cannot return an old timing"
     var req = try model.request(&d);
     defer req.deinit();
     var y: [2]f32 = undefined;
+    try req.run(&x, &y);
+    try req.enableReplay();
     try req.run(&x, &y);
     _ = try req.elapsedNs();
     const record = api.cudaEventRecord;
