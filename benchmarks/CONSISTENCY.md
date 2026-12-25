@@ -1,5 +1,7 @@
 # Repeated latency qualification
 
+The [December 25 follow-up](GPU_TAILS.md) revisits the eight GPU regressions in this report and measures graph replay.
+
 December 24, 2026 · [Tested source](https://github.com/AIndian/zig-ml-compiler/tree/64552cb) · [Previous measurements](LATENCY.md) · [Procedure](../docs/QUALIFICATION.md#performance-qualification)
 
 **All three consecutive runs passed under normal scheduling.** The new build scored **74/75, 74/75 and 71/75**, up from 70/75, 69/75 and 74/75. That brings the total from 213/225 to 219/225 (97.3%). All 15 shape medians passed in each run. Resident GPU throughput ranged from 95.49% to 100.65% of direct tuned cuBLASLt.

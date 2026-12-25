@@ -1,6 +1,6 @@
 # Qualifying a Zig ML build
 
-A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [repeatability report](../benchmarks/CONSISTENCY.md) covers the latest latency trials. The [earlier matrix](../benchmarks/MATRIX.md) describes the diagnostic runs. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
+A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [GPU latency report](../benchmarks/GPU_TAILS.md) covers the latest latency trials. The [earlier matrix](../benchmarks/MATRIX.md) describes the diagnostic runs. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
 
 ## Tested configurations
 
@@ -56,7 +56,9 @@ The [Zig worker](../src/stress.zig) prepares five constant models and warms each
 | 256 × 128 × 128 | Larger residual block |
 | 64 × 512 × 512 | Wider product and larger weights |
 
-Each group submits two requests to different CUDA streams with separate page-locked output buffers. A single host thread runs a third prediction on the CPU, then waits for both CUDA streams, alternating the wait order. The three requests use different inputs from a rotation of four. This tests multiple outstanding requests. It does not require simultaneous kernel execution or exercise concurrent host threads.
+Each group submits two requests to different CUDA streams with separate page-locked output buffers. The first uses ordinary dispatch. The second replays a request-local graph prepared before warmup. A single host thread runs a third prediction on the CPU, then waits for both CUDA streams, alternating the wait order. The three requests use different inputs from a rotation of four. This tests multiple outstanding requests. It does not require simultaneous kernel execution or exercise concurrent host threads.
+
+The [supervisor](../scripts/soak.py) requires one verified replay per round on each shape at every checkpoint. New runs fail if replay cannot be initialized. Historical logs with two ordinary streams still verify and report zero replay requests.
 
 Before each group, the worker fills output buffers with NaNs to catch partial writes. A separate integer calculation builds expected answers once. Inputs use multiples of 1/16, weights and biases use multiples of 1/64, and the dot products fit exactly in binary32. The worker checks **every element** on CPU and GPU. One mismatch fails the run. This workload complements the randomized, cancellation and ONNX validation tests.
 
@@ -72,7 +74,7 @@ Before each group, the worker fills output buffers with NaNs to catch partial wr
 
 Start with `zig build qualify -Dcuda=true -Doptimize=fast -- 0 --smoke` to check the device and all 22 cases. This short run uses two warmups and 50 calls per mode. The evidence collector rejects smoke data.
 
-Use a clean checkout, an idle machine with `nvidia-smi` available and a fresh file for each run. Collect three standard matrices in sequence and verify them together. See the [repeatability report](../benchmarks/CONSISTENCY.md) for the measured results.
+Use a clean checkout, an idle machine with `nvidia-smi` available and a fresh file for each run. Collect three standard matrices in sequence and verify them together. See the [GPU latency report](../benchmarks/GPU_TAILS.md) for the measured results.
 
 ```sh
 python -B benchmarks/qualify.py matrix-1.json --processes 5
@@ -83,6 +85,8 @@ python -B benchmarks/check_streak.py --revision "$(git rev-parse HEAD)" matrix-1
 
 The [collector](../benchmarks/qualify.py) verifies the complete workload and sample counts for each process. Every timing comes from [Zig](../src/qualify.zig). The matrix includes first calls, host and resident requests, queued throughput, automatic dispatch and a direct cuBLASLt control. The largest CPU product receives a single correctness and first-call check per process. The 4,096-square sustained measurements target GPU throughput.
 
+Explicit GPU warm timings now use [request replay](CUDA.md#replaying-a-request). The first host prediction remains uncaptured. The worker records `replay_prepare_ns` separately and verifies each prediction block after enabling replay. The explicit host path still uses caller buffers. The direct cuBLASLt control still bypasses the graph. Capture costs, first requests and sustained latency should be compared separately.
+
 The selector calibrates on separate inputs. For each shape and process, divide the automatic median by the lower of the CPU and host-to-host GPU medians. A ratio at or below 1.10 passes. The `--release` option requires all the following conditions.
 
 - At least **70 of 75** individual trials must pass across five processes. With more processes the required fraction remains 14/15. At least 14 of the 15 shapes must pass by median ratio.
@@ -92,6 +96,30 @@ The selector calibrates on separate inputs. For each shape and process, divide t
 The [repeatability check](../benchmarks/check_streak.py) applies `--release` to each supplied file. It requires at least three five-process runs with matching revision, OS, CPU, CUDA versions, GPU description, Zig build and scheduling. It rejects duplicate JSON keys and repeated sets of CPU, host and automatic samples, including reordered copies. A single failed run fails the entire check. The audit cannot detect omitted files, so retain all attempts and use the [GPU workflow](GPU_CI.md) to collect them together.
 
 For a single diagnostic run, append `--release` to the collection command or run `python -B benchmarks/qualify.py matrix-1.json --summarize --release`. The collector saves complete measurements before returning nonzero on a miss. The standalone speed of the chosen backend helps diagnose selection errors. Only actual automatic latency counts. The historical `--enforce` option retains the earlier 90% individual threshold for replaying [older evidence](../benchmarks/MATRIX.md). Older records without scheduling data cannot satisfy `--release`.
+
+### Comparing GPU latency
+
+Keep three recorded matrices for each revision. Run the [comparison](../benchmarks/compare_tails.py) from a checkout containing the updated tools. Each series must use one commit and a matching environment. The tool replays the structural checks and reports the release pass count for each revision, including a failing baseline.
+
+```sh
+python -B benchmarks/compare_tails.py --before old-1.json old-2.json old-3.json --after matrix-1.json matrix-2.json matrix-3.json --enforce
+```
+
+For every GPU and automatic mode, the tool pools the five processes in each run, computes the median and 95th percentile (p95), and uses the median of three per-run statistics as the reference. All three new values must exceed the reference by more than 5% for the median or 10% for p95 to flag a regression. It also reports CUDA event times when available. A queued sample averages 50 calls. Its p95 describes those group averages.
+
+Use `--all` for the full comparison. With `--enforce`, exit code 1 indicates a repeated regression. Invalid evidence returns code 2. Passing this comparison and passing the [three-run release check](../benchmarks/check_streak.py) answer different questions. Investigate each flag before release.
+
+### Paired dispatch checks
+
+Use the [paired worker](../src/replay_pairs.zig) to check whether a difference persists when the paths alternate within one process. It measures the same prepared FP32 model with two requests, using the same host buffers and exact reference answers as the matrix. Each of six cases runs 20 pairs. Ordinary dispatch goes first in ten pairs and replay goes first in ten. Each block includes 20 single warmups, then 1,000 measured calls. The queued blocks use 50 launches per timing sample.
+
+```sh
+zig build replay-pairs-bin -Dcuda=true -Doptimize=fast
+./zig-out/bin/replay-pairs > pairs.jsonl
+python -B benchmarks/replay_pairs.py pairs.jsonl
+```
+
+Use `./zig-out/bin/replay-pairs.exe` on Windows. Choose a new output file. The [summary](../benchmarks/replay_pairs.py) reports pooled wall and event times and counts the pairs in which replay had a lower wall statistic. Each pair compares two blocks. The results can differ from comparing pooled samples. Keep these diagnostics separate from the three release runs.
 
 ### Investigating timing order
 
