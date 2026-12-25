@@ -1,0 +1,74 @@
+"""Offline GPU tail comparisons using the same synthetic matrices as the release audit."""
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import test_streak
+else:
+    import test_streak
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+try:
+    import compare_tails
+finally:
+    sys.path.pop(0)
+
+
+class CompareTails(unittest.TestCase):
+    def test_threshold_ties_and_single_outliers(self):
+        before = [980, 1000, 2000]
+        for percent, threshold in ((5, 1050), (10, 1100)):
+            self.assertFalse(compare_tails.repeated(before, [3000, threshold, 3000], percent))
+            self.assertFalse(compare_tails.repeated(before, [990, 970, 3000], percent))
+            self.assertTrue(compare_tails.repeated(before, [3000, threshold + 1, 3000], percent))
+
+    def test_queued_groups_and_automatic_calls_use_per_call_times(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as text:
+            paths = [Path(tmp) / f"{i}.json" for i in range(6)]
+            for i, path in enumerate(paths):
+                data = test_streak.matrix(i)
+                candidate = i >= 3
+                if candidate:
+                    data["metadata"]["revision"] = "b" * 40
+                for run in data["runs"]:
+                    for row in run["rows"]:
+                        modes = {r["mode"]: r for r in row["results"]}
+                        if row["case"]["kind"] == "residual":
+                            # Two of 20 groups change only the p95, each spans 50 launches.
+                            q = modes["queued"]
+                            q["wall_ns"] = [50000] * 18 + [60000 if candidate else 50000] * 2
+                            q["event_ns"] = [45000 if candidate else 40000] * 20
+                        # Keep the distinct first timing and change only the auto tail.
+                        if candidate and row["case"]["kind"] == "sweep" and row["case"]["m"] == 1:
+                            modes["auto"]["wall_ns"][-100:] = [20] * 100
+                path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(compare_tails.compare(paths[:3], paths[3:]), 4)
+            report = text.getvalue()
+            self.assertIn("queued p95 | 1.000 | 1.200 1.200 1.200 | +20.0% | 0.800 0.900", report)
+            self.assertIn("auto p95 | 0.010 | 0.020 0.020 0.020 | +100.0% | -", report)
+            self.assertNotIn("queued median", report)
+
+    def test_require_different_revisions_and_matching_environment(self):
+        for new, reason in [(("a", "host"), "different revisions"),
+                            (("b", "other"), "different environments")]:
+            results = [(("a", "host"), []), (new, [])]
+            with patch.object(compare_tails, "series", side_effect=results):
+                with self.assertRaisesRegex(ValueError, reason):
+                    compare_tails.compare([], [])
+        with self.assertRaisesRegex(ValueError, "three matrices"):
+            compare_tails.series([], set())
+
+    def test_enforcement_is_optional(self):
+        command = ["compare_tails.py", "--before", "1", "2", "3", "--after", "4", "5", "6"]
+        with patch.object(compare_tails, "compare", return_value=1):
+            with patch.object(sys, "argv", command):
+                compare_tails.main()
+            with patch.object(sys, "argv", command + ["--enforce"]), self.assertRaises(SystemExit) as exit_:
+                compare_tails.main()
+            self.assertEqual(exit_.exception.code, 1)

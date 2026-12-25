@@ -142,6 +142,12 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
     const first_host = elapsed(io, host_start);
     if (!std.mem.eql(f32, y, expected)) return error.HostMismatch;
 
+    // Record capture independently. The first host request stays cold, and
+    // the ordinary timed groups still include events, transfers and waits.
+    const replay_start = clock.now(io);
+    try req.enableReplay();
+    const replay_prepare_ns = elapsed(io, replay_start);
+
     const Auto = cuda.Auto(Model);
     var runner: Auto = .{};
     defer runner.deinit();
@@ -251,6 +257,8 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .mode_order = order[0 .. blocks * modes.len],
         .open_ns = open_ns,
         .prepare_ns = prepare_ns,
+        .replay_prepare_ns = replay_prepare_ns,
+        .replay = req.replay_enabled,
         .first_cpu_ns = first_cpu,
         .first_host_ns = first_host,
         .explicit_device_bytes = device_bytes,

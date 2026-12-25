@@ -52,6 +52,11 @@ def validate_case(row, case, rep, balanced=False):
             == ("fast", 1, "fp32", 20), "incorrect build or warmup count")
     require(min(row[x] for x in ("open_ns", "prepare_ns", "first_host_ns", "explicit_device_bytes")) > 0
             and row["first_cpu_ns"] >= 0, "invalid cold timing or allocations")
+    # Prior matrices predate graph preparation. New records must report it
+    # independently of both the first prediction and measured inference.
+    if "replay" in row or "replay_prepare_ns" in row:
+        require(row.get("replay") is True and type(row.get("replay_prepare_ns")) is int
+                and row["replay_prepare_ns"] > 0, "invalid graph preparation")
     order = common.rotate(modes(case), rep + CASES.index(case))
     require([r["mode"] for r in row["results"]] == order, "incorrect mode order")
     # The original single-block records predate explicit mode_order.
@@ -70,6 +75,7 @@ def validate_case(row, case, rep, balanced=False):
                 and all(type(t) is int and t >= 0 for t in events), "invalid timing")
     if kind == "sweep":
         d = row["decision"]
+        require(d.get("replay") is row.get("replay"), "graph calibration and execution differ")
         require(d["cache_hit"] is True and d["reason"] == "measured"
                 and min(d["cuda_ns"], d["cpu_ns"], row["calibration_ns"]) > 0
                 and d["device"] == ("cuda" if d["cuda_ns"] < d["cpu_ns"] else "cpu"),

@@ -29,6 +29,19 @@ def fixture(index):
 
 
 class Matrix(unittest.TestCase):
+    def test_graph_setup_and_selector_must_agree(self):
+        row = fixture(3)
+        row.update(replay=True, replay_prepare_ns=42)
+        row["decision"]["replay"] = True
+        qualify.validate_case(row, qualify.CASES[3], 0)
+        for invalid in (dict(replay=False), dict(replay_prepare_ns=0), dict(replay_prepare_ns=True),
+                        dict(decision=row["decision"] | dict(replay=False))):
+            with self.assertRaisesRegex(ValueError, "graph"):
+                qualify.validate_case(row | invalid, qualify.CASES[3], 0)
+        del row["replay_prepare_ns"]
+        with self.assertRaisesRegex(ValueError, "graph"):
+            qualify.validate_case(row, qualify.CASES[3], 0)
+
     def test_cpu_pack_limit_excludes_bias_and_input(self):
         for index in (3, 7, 16):
             case = qualify.CASES[index]
