@@ -306,6 +306,7 @@ pub fn Request(comptime Model: type) type {
 
         fn launchGraph(self: *Self) !void {
             const exec = self.graph_exec orelse return error.GraphNotCaptured;
+            if (!self.input_ready) return error.InputNotReady;
             self.diagnostic.* = .{ .device = self.model.info.device, .operation = "replay" };
             try self.diagnostic.runtime(self.api.graphs.?.cudaGraphLaunch(exec, self.stream));
         }

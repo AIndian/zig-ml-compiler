@@ -66,7 +66,7 @@ class Streak(unittest.TestCase):
     def test_changed_revision_or_host_does_not_match(self):
         data = matrix(0)
         expected = check_streak.environment(data)
-        for change in (dict(revision="b" * 40), dict(processor="other"), dict(gpus=["other"]),
+        for change in (dict(revision="b" * 40), dict(processor="other"), dict(gpus=["other"]), dict(replay=True),
                        dict(zig="other"), dict(os="other")):
             changed = data | dict(metadata=data["metadata"] | change)
             self.assertNotEqual(check_streak.environment(changed), expected)

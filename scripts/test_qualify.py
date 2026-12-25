@@ -135,6 +135,16 @@ class Matrix(unittest.TestCase):
             auto[7]["wall_ns"] = [12] * 1000
             self.assertFalse(qualify.summarize(data))
 
+    def test_replay_evidence_cannot_disappear_or_change_within_a_run(self):
+        data, _ = self.matrix()
+        data["metadata"]["replay"] = True
+        with self.assertRaisesRegex(ValueError, "inconsistent graph replay"):
+            qualify.summarize(data)
+        del data["metadata"]["replay"]
+        data["runs"][0]["rows"][0].update(replay=True, replay_prepare_ns=100)
+        with self.assertRaisesRegex(ValueError, "inconsistent graph replay"):
+            qualify.summarize(data)
+
     def test_release_latency_boundary_scales_with_process_count(self):
         for processes in (5, 6):
             data, auto = self.matrix(processes=processes)

@@ -164,7 +164,7 @@ def collect(zig, repetitions, balanced=False):
     require(not output("git", "status", "--porcelain", "--", "build.zig", "build.zig.zon", "src",
                        "benchmarks/qualify.py", "benchmarks/cuda_collect.py"), "commit the sources first")
     meta = dict(revision=output("git", "rev-parse", "HEAD"), os=platform.platform(), zig=output(zig, "version"),
-                processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced,
+                processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced, replay=True,
                 gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
@@ -222,6 +222,14 @@ def dispatch_ratios(row, results):
     return median(results["auto"]["wall_ns"]) / faster, selected / faster
 
 
+def uses_replay(data):
+    # The first replay-enabled worker predated the top-level metadata flag.
+    first = data["runs"][0]["rows"][0]
+    replay = data["metadata"].get("replay", "replay" in first)
+    require(type(replay) is bool, "invalid graph replay metadata")
+    return replay
+
+
 def summarize(data, *, release=False):
     runs, meta = data["runs"], data["metadata"]
     balanced = meta.get("balanced", False)
@@ -229,10 +237,12 @@ def summarize(data, *, release=False):
     require(len(runs) == meta["processes"] >= MIN_RUNS, "missing processes")
     grouped = {case: [] for case in CASES}
     gpu = runs[0]["rows"][0]["gpu"]
+    replay = uses_replay(data)
     calls = 0
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
         for case, row in zip(common.rotate(CASES, rep*5), run["rows"], strict=True):
+            require(("replay" in row) == replay, "inconsistent graph replay records")
             validate_case(row, case, rep, balanced)
             require(row["gpu"] == gpu and row["zig"] == meta["zig"], "device or toolchain changed")
             grouped[case].append(row)

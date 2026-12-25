@@ -57,7 +57,7 @@ class CompareTails(unittest.TestCase):
     def test_require_different_revisions_and_matching_environment(self):
         for new, reason in [(("a", "host"), "different revisions"),
                             (("b", "other"), "different environments")]:
-            results = [(("a", "host"), []), (new, [])]
+            results = [(("a", "host", False), []), (new + (True,), [])]
             with patch.object(compare_tails, "series", side_effect=results):
                 with self.assertRaisesRegex(ValueError, reason):
                     compare_tails.compare([], [])

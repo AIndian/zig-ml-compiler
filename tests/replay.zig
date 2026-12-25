@@ -62,6 +62,23 @@ test "automatic replay keeps warmup data private and routes only matching transf
     try same(f32, &.{ 0, 3 }, y);
 }
 
+test "explicit graph launch cannot expose the preparation warmup" {
+    var api = try cuda.Api.open();
+    defer api.close();
+    var d: cuda.Diagnostic = .{};
+    const identity = try ml.GraphPlan(0).init(.{ .input = .{ .rows = 1, .cols = 1 }, .nodes = &.{}, .outputs = &.{0} }, .{});
+    var model = try cuda.prepare(&api, identity, &.{}, .{}, &d);
+    defer model.deinit();
+    var req = try model.request(&d);
+    defer req.deinit();
+    try req.enableReplay();
+    try req.begin();
+    try fails(error.InputNotReady, req.enqueueReplay());
+    var output = [_]f32{-1};
+    try fails(error.RequestFailed, req.download(&output));
+    try same(f32, &.{-1}, &output);
+}
+
 test "a graph submission failure blocks both download and reuse" {
     const Fault = struct {
         fn fail(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {

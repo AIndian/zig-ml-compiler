@@ -259,6 +259,9 @@ pub fn Auto(comptime Model: type) type {
                 (budget - reserve) / contenders,
                 if (excluded != 0) reserve / excluded else 0,
             };
+            // Compare excluded candidates only with measured contenders.
+            // A second stale pilot must never suppress a necessary recheck.
+            var best_confirmed: u64 = std.math.maxInt(u64);
             for (shares, 0..) |share, round| {
                 if (share == 0) continue;
                 const recheck = round == 1;
@@ -266,7 +269,7 @@ pub fn Auto(comptime Model: type) type {
                 for (paths) |path| {
                     const i = @backingInt(path);
                     if ((pilot[i] > cutoff) != recheck or pilot[i] > share / initial) continue;
-                    if (recheck and pilot[i] > std.mem.min(u64, &medians)) continue;
+                    if (recheck and pilot[i] > best_confirmed) continue;
 
                     // Discard the old burst only for an excluded candidate
                     // that would now win. One new window suffices to recheck it.
@@ -285,6 +288,7 @@ pub fn Auto(comptime Model: type) type {
                     const window = recent[0..@min(used, recent.len)];
                     std.mem.sort(u64, window, {}, std.sort.asc(u64));
                     medians[i] = window[window.len / 2];
+                    best_confirmed = @min(best_confirmed, medians[i]);
                 }
                 if (!valid(expected, output) or (staged != null and !valid(expected, staged.?)))
                     return .{ .reason = .invalid_output };

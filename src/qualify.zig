@@ -208,6 +208,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
                 if (gpu_time) try ref.poison(&req, y);
                 if (s.kind == .sweep and mode == .auto) {
                     if (runner.request) |*q| try ref.poison(q, y);
+                    if (runner.staging) |buffers| @memset(&buffers.output, std.math.nan(f32));
                 }
             }
             const start = clock.now(io);
