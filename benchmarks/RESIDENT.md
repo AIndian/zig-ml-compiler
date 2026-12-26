@@ -2,6 +2,8 @@
 
 December 26, 2026 · [Measured source](https://github.com/AIndian/zig-ml-compiler/tree/749387e) · [Previous measurements](POOLED_P95.md) · [Qualification procedure](../docs/QUALIFICATION.md#performance-qualification)
 
+**Follow-up.** The [adaptive submission report](EVENTS.md) records six subsequent runs that each met the strict 69.08 µs target.
+
 **Automatic dispatch passed all six runs. The resident p95 regression remains open.** The new build passed 448 of 450 latency trials under normal scheduling, with at least 73 of 75 in each run. Every run passed all 15 shape medians and both GPU throughput targets.
 
 For a request whose inputs are already on the GPU, the 95th percentile of elapsed time fell from **98.4 to 76.3 µs** across the full sets of measurements, a 22.5% improvement. In a separate alternating test the new configuration won 94 of 100 comparisons and reduced pooled p95 from **71.9 to 53.8 µs**. The full workload still saw bursts of slow calls. All three confirmation runs exceeded the original 69.08 µs review limit. Keep production release on hold.

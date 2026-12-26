@@ -22,7 +22,7 @@ zig build cuda-run -Dcuda=true
 zig build cuda-bench -Dcuda=true -Doptimize=fast
 ```
 
-The CPU-only build runs 36 tests, including ONNX and C interface checks. `cuda-check` compiles the GPU programs and tests without running them, so ordinary CI hosts need no toolkit or GPU. Each `test -Dcuda=true` command runs 75 tests. The importer and C interface also execute GPU checks in this configuration. The dedicated CUDA suite accounts for 39 of the tests. Use `cuda-test` for just those tests. To run NVIDIA's device memory checker, make `compute-sanitizer` available on your path, then run the following commands. On Windows the installed executable ends in `.exe`.
+The CPU-only build runs 36 tests, including ONNX and C interface checks. `cuda-check` compiles the GPU programs and tests without running them, so ordinary CI hosts need no toolkit or GPU. Each `test -Dcuda=true` command runs 77 tests. The importer and C interface also execute GPU checks in this configuration. The dedicated CUDA suite accounts for 41 of the tests. Use `cuda-test` for just those tests. To run NVIDIA's device memory checker, make `compute-sanitizer` available on your path, then run the following commands. On Windows the installed executable ends in `.exe`.
 
 ```sh
 zig build cuda-test-bin -Dcuda=true
@@ -127,6 +127,32 @@ try request.runSync(&next_x, &next_y);
 ```
 
 The replay setting applies to `run`, `runSync`, `enqueue` and `enqueueHost`. The first and last timing events still surround each timed group. `runSync` uses a stream wait and invalidates old event times. `enqueueDevice` always dispatches directly at the caller's device addresses. An ordinary request without `enableReplay` keeps its original behavior.
+
+### Adaptive resident submission
+
+For latency-sensitive, single-request inference with data already on the GPU, the [resident runner](../src/cuda/resident.zig) can move one graph launch to a waiting host thread after a burst of slow CUDA start events. Use the same request across calls to retain its timing history. The example assumes a prepared model, host input and output slices, a diagnostic value and a thread-safe `std.Io`.
+
+```zig
+var request = try model.request(&diagnostic);
+defer request.deinit();
+try request.upload(input);
+try request.enableReplay();
+
+var resident: ml.cuda.Resident(@TypeOf(request)) = .{};
+try resident.init(&request, io);
+defer resident.deinit();
+
+try resident.run();
+const gpu_ns = try request.elapsedNs();
+std.debug.print("GPU time {d} ns\n", .{gpu_ns});
+try request.download(output);
+```
+
+A local call normally runs `begin`, `enqueue` and `finish` on the caller. If two of the last eight local starts took more than 12 µs each, the next call hands `begin` and `enqueue` to a helper. The helper attaches to the request stream’s CUDA context. It returns control after launching the graph. The caller always records the final event on that stream and waits for completion. After that one handoff, submission returns to the caller with a fresh history. The 12 µs setting comes from the [measured start-event delays](../benchmarks/EVENTS.md). The decision reads no CPU identifier and sets no affinity or priority.
+
+The runner adds one normally scheduled thread per initialized runner, two host clock reads per call and a wakeup when it hands off work. The helper sleeps between handoffs. The GPU uses the same buffers, workspace, graph and two CUDA events throughout. Wall timing includes the handoff and completion wait. `gpu_ns` measures the CUDA event interval only.
+
+Keep the runner, request and their parents at stable addresses. Use one caller at a time with the request’s CUDA context current. An upload between calls replaces the input. Do not overlap a call with other access to the request or its diagnostic. Deinitialize the runner before the request to join the helper. A failed launch is returned without retry. Discard a failed request. Ordinary `begin`, `enqueue` and `finish` remain available for applications that want no auxiliary thread or need multiple operations per group.
 
 ### Queuing repeated resident calls
 
