@@ -116,3 +116,15 @@ class CompareTails(unittest.TestCase):
                 replay_pairs.summarize(altered, dense128=True)
         with self.assertRaisesRegex(ValueError, "complete pairs"):
             replay_pairs.summarize(rows)
+
+    def test_multiple_paired_processes_report_pooled_and_paired_results(self):
+        rows = self.pair_rows()
+        more = [row | dict(wall_ns=[v * 10 for v in row["wall_ns"]]) for row in rows]
+        with redirect_stdout(StringIO()) as text:
+            replay_pairs.summarize(rows, additional=[more])
+        self.assertIn("queued | p95 | 20.000 10.000 | 2.000 1.000 | 40/40 | -50.0%", text.getvalue())
+        with self.assertRaisesRegex(ValueError, "reused wall samples"):
+            replay_pairs.summarize(rows, additional=[rows])
+        more[0]["gpu"] = {"device": 42}
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "wrong case, device"):
+            replay_pairs.summarize(rows, additional=[more])

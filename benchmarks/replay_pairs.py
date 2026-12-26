@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+from statistics import median
 
 if __package__:
     from .qualify import require, stats
@@ -9,24 +10,31 @@ else:
     from qualify import require, stats
 
 
-def summarize(rows, *, dense128=False):
+def summarize(rows, *, dense128=False, additional=()):
     cases = [("sweep", 1, 128, "queued"), ("sweep", 16, 128, "queued"),
              ("sweep", 64, 128, "host"), ("sweep", 64, 2048, "resident"),
              ("residual", 16, 128, "host"), ("residual", 16, 128, "resident")]
     if dense128:
         cases = cases[:3]
-    require(len(rows) == len(cases) * 40, "expected 20 complete pairs per case")
+    reports = [rows, *additional]
+    require(all(len(report) == len(cases) * 40 for report in reports), "expected 20 complete pairs per case")
+    fingerprints = set()
+    for report in reports:
+        fingerprint = tuple(tuple(row["wall_ns"]) for row in report)
+        require(fingerprint not in fingerprints, "reused wall samples")
+        fingerprints.add(fingerprint)
     if dense128:
         print("Microseconds per call, cuBLASLt then packed dense128, both with graph replay. "
               "Wins count lower packed wall times per pair.")
     else:
         print("Microseconds per call, ordinary then replay. Wins count lower replay wall times per pair.")
-    print("Case | mode | statistic | wall | event | wins")
+    print("Case | mode | statistic | pooled wall | pooled event | wins | median paired change")
     for i, (kind, m, width, mode) in enumerate(cases):
         group = 50 if mode == "queued" else 1
         blocks = [[], []]
-        for j, row in enumerate(rows[i*40:(i+1)*40]):
-            pair, position = divmod(j, 2)
+        samples = (row for report in reports for row in report[i*40:(i+1)*40])
+        for j, row in enumerate(samples):
+            pair, position = divmod(j % 40, 2)
             candidate = (pair + position) % 2 == 1
             require(row["case"] == dict(kind=kind, m=m, k=width, n=width) and row["mode"] == mode
                     and row["gpu"] == rows[0]["gpu"] and row["checked"] == m * width,
@@ -52,15 +60,17 @@ def summarize(rows, *, dense128=False):
             def display(clock):
                 return " ".join(f"{stats([v for r in path for v in r[clock]])[metric]/group/1000:.3f}"
                                 for path in blocks)
-            wins = sum(stats(new["wall_ns"])[metric] < stats(old["wall_ns"])[metric]
-                       for old, new in zip(*blocks, strict=True))
+            changes = [stats(new["wall_ns"])[metric] / stats(old["wall_ns"])[metric] - 1
+                       for old, new in zip(*blocks, strict=True)]
+            wins = sum(change < 0 for change in changes)
             print(kind, f"{m}x{width}", "|", mode, "|", metric, "|", display("wall_ns"),
-                  "|", display("event_ns"), "|", f"{wins}/20")
+                  "|", display("event_ns"), "|", f"{wins}/{len(changes)}", "|", f"{median(changes):+.1%}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("report", type=Path)
+    parser.add_argument("reports", type=Path, nargs="+", help="One or more matching diagnostic runs")
     parser.add_argument("--dense128", action="store_true", help="Compare replayed cuBLASLt and packed kernels")
     args = parser.parse_args()
-    summarize([json.loads(line) for line in args.report.read_bytes().splitlines()], dense128=args.dense128)
+    first, *others = [[json.loads(line) for line in path.read_bytes().splitlines()] for path in args.reports]
+    summarize(first, dense128=args.dense128, additional=others)
