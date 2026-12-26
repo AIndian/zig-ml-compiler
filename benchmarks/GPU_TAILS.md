@@ -1,5 +1,7 @@
 # GPU tail latency with CUDA Graph replay
 
+The [width-128 follow-up](WIDTH128.md) measures a packed FP32 kernel against the three regressions identified here.
+
 December 25, 2026 · [Measured revision](https://github.com/AIndian/zig-ml-compiler/tree/35be8e0) · [Previous results](CONSISTENCY.md) · [Qualification guide](../docs/QUALIFICATION.md#performance-qualification)
 
 **Automatic dispatch passed 74/75, 73/75 and 74/75 trials under normal scheduling.** The total rose from 219/225 to 221/225 (98.2%). Each run passed all 15 shape medians and both large GPU throughput targets. All eight GPU statistics flagged in the previous report improved. For the residual network, the median of the three host GPU p95 values fell from 128.1 to 56.5 µs.

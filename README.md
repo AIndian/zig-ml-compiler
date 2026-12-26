@@ -3,12 +3,12 @@
 A Zig compiler for dense neural networks on CPUs and NVIDIA GPUs. The v1.0
 development build tests 22 workloads, exercises private CUDA context loss,
 and verifies signed packages during rollback. On a Ryzen 7 9800X3D and
-RTX 5090, [automatic dispatch](benchmarks/GPU_TAILS.md) passed **74/75,
-73/75 and 74/75** latency trials under normal scheduling. All three runs
-met both GPU throughput targets. Residual host GPU p95 fell from 128.1 to
-56.5 µs across the two series. **Production release is on hold.** Three
-width-128 GPU timings need investigation, and the
-[full-day run](benchmarks/V10.md#full-day-stress-test) covered an earlier build.
+RTX 5090, [automatic dispatch](benchmarks/WIDTH128.md) passed **75/75,
+74/75 and 73/75** latency trials under normal scheduling. All three runs
+met both GPU throughput targets. A packed FP32 kernel cleared the three
+previous width-128 regression flags. **Production release is on hold.**
+Queued latency still varies, four other GPU timings need investigation,
+and the [full-day run](benchmarks/V10.md#full-day-stress-test) covered an earlier build.
 
 The compiler imports fixed-shape ONNX models and exposes a versioned C interface.
 The Zig API also supports measured device selection, cuBLASLt
@@ -26,6 +26,7 @@ Both paths use the same shape checks, fusion rules and memory planner.
 - [Deployment guide](docs/DEPLOY.md) covers supported ONNX files, resource limits, C ABI v1 and Zig usage.
 - [Qualification guide](docs/QUALIFICATION.md) covers the test matrix, full-day stress test, memory limits and worker restart.
 - [Packaging and rollback](docs/PACKAGING.md) explains archive creation, signing, verification and restoring an earlier build.
+- [Width-128 benchmarks](benchmarks/WIDTH128.md) compare the packed kernel with cuBLASLt and report the three consecutive qualification runs.
 - [GPU tail latency](benchmarks/GPU_TAILS.md) compares CUDA Graph replay with the [previous series](benchmarks/CONSISTENCY.md) and includes paired dispatch measurements.
 - [Repeated latency qualification](benchmarks/CONSISTENCY.md) compares three consecutive CPU and GPU runs with the [earlier measurements](benchmarks/LATENCY.md).
 - [Release performance matrix](benchmarks/MATRIX.md) measures CPU and GPU inference, automatic selection and tuned cuBLASLt throughput.
