@@ -45,6 +45,11 @@ def execution_order(order, balanced):
     return [mode for block in rotations + [block[::-1] for block in rotations] for mode in block]
 
 
+def eligible_dense128(case):
+    kind, m, k, n = case
+    return kind == "sweep" and k == n == 128 and m <= 64
+
+
 def validate_case(row, case, rep, balanced=False):
     kind, m, k, n = case
     require(row["case"] == dict(kind=kind, m=m, k=k, n=n), "missing or misordered workload")
@@ -57,6 +62,10 @@ def validate_case(row, case, rep, balanced=False):
     if "replay" in row or "replay_prepare_ns" in row:
         require(row.get("replay") is True and type(row.get("replay_prepare_ns")) is int
                 and row["replay_prepare_ns"] > 0, "invalid graph preparation")
+    if "dense128" in row:
+        require(type(row["dense128"]) is bool and
+                (not row["dense128"] or eligible_dense128(case) and row["workspace_bytes"] == 0),
+                "invalid dense128 dispatch")
     order = common.rotate(modes(case), rep + CASES.index(case))
     require([r["mode"] for r in row["results"]] == order, "incorrect mode order")
     # The original single-block records predate explicit mode_order.
@@ -75,6 +84,7 @@ def validate_case(row, case, rep, balanced=False):
                 and all(type(t) is int and t >= 0 for t in events), "invalid timing")
     if kind == "sweep":
         d = row["decision"]
+        require(d.get("dense128") is row.get("dense128"), "dense128 calibration and execution differ")
         require(d.get("replay") is row.get("replay"), "graph calibration and execution differ")
         require(d["cache_hit"] is True and d["reason"] == "measured"
                 and min(d["cuda_ns"], d["cpu_ns"], row["calibration_ns"]) > 0
@@ -186,6 +196,8 @@ def collect(zig, repetitions, balanced=False):
                     row = json.loads(line)
                     case = CASES[(len(rows) + rep*5) % len(CASES)]
                     validate_case(row, case, rep, balanced)
+                    if eligible_dense128(case):
+                        meta.setdefault("dense128", row["dense128"])
                     rows.append(row)
                     if sys.platform.startswith("linux"):
                         try:
@@ -238,11 +250,16 @@ def summarize(data, *, release=False):
     grouped = {case: [] for case in CASES}
     gpu = runs[0]["rows"][0]["gpu"]
     replay = uses_replay(data)
+    if "dense128" in meta:
+        require(type(meta["dense128"]) is bool, "invalid dense128 metadata")
     calls = 0
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
         for case, row in zip(common.rotate(CASES, rep*5), run["rows"], strict=True):
             require(("replay" in row) == replay, "inconsistent graph replay records")
+            require(("dense128" in row) == ("dense128" in meta) and
+                    ("dense128" not in row or row["dense128"] is (meta["dense128"] and eligible_dense128(case))),
+                    "inconsistent dense128 records")
             validate_case(row, case, rep, balanced)
             require(row["gpu"] == gpu and row["zig"] == meta["zig"], "device or toolchain changed")
             grouped[case].append(row)

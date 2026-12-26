@@ -59,7 +59,7 @@ def compare(before, after, show_all=False):
     old_env, prior = series(before, seen)
     new_env, current = series(after, seen)
     qualify.require(old_env[0] != new_env[0], "expected different revisions")
-    # The graph policy may change between revisions. Require the same
+    # The graph and kernel policies may change between revisions. Require the same
     # hardware, software and scheduling, and one policy within each series.
     qualify.require(old_env[1:-1] == new_env[1:-1], "different environments")
     print("Microseconds per call. Reference and events are medians of three per-run statistics.")

@@ -19,6 +19,7 @@ RSS_LIMIT = 1024 << 20
 RSS_GROWTH = 64 << 20
 SHAPES = [(3, 5, 7, False), (17, 127, 131, False), (16, 128, 128, True),
           (256, 128, 128, True), (64, 512, 512, False)]
+DENSE128 = [(m, 128, 128, False) for m in (1, 16, 64)]
 
 
 def utc():
@@ -48,11 +49,18 @@ def peak_bytes(child):
     return None
 
 
-def check_setup(record, duration, interval, replay):
+def check_setup(record, duration, interval, replay, dense128):
     require(record["event"] == "ready" and record["seconds"] == duration
             and record["interval"] == interval, "worker configuration mismatch")
-    require([(s["m"], s["k"], s["n"], s["residual"]) for s in record["shapes"]] == SHAPES,
+    shapes = SHAPES + DENSE128 if dense128 else SHAPES
+    require([(s["m"], s["k"], s["n"], s["residual"]) for s in record["shapes"]] == shapes,
             "unexpected model set")
+    if dense128:
+        flags = record.get("dense128")
+        require(replay and isinstance(flags, list) and all(type(v) is bool for v in flags)
+                and flags == [case in DENSE128 for case in shapes], "missing dense128 coverage")
+    else:
+        require("dense128" not in record, "unexpected dense128 metadata")
     require((record["cpu_per_round"], record["cuda_per_round"], record["warmups"],
              record["selection"], record["precision"]) == (1, 2, 20, "explicit", "fp32"),
             "incorrect workload")
@@ -77,8 +85,9 @@ def check_progress(row, ready, previous):
     require(row["elapsed_ns"] - previous["elapsed_ns"] <= (ready["interval"] + 30) * 10**9,
             "missing interval")
     elements = 0
-    for i, (entry, (m, _, n, _)) in enumerate(zip(row["totals"], SHAPES, strict=True)):
-        require(entry["rounds"] * len(SHAPES) == row["rounds"], "unbalanced shapes")
+    for i, (entry, shape) in enumerate(zip(row["totals"], ready["shapes"], strict=True)):
+        m, n = shape["m"], shape["n"]
+        require(entry["rounds"] * len(ready["shapes"]) == row["rounds"], "unbalanced shapes")
         if ready.get("replay_per_round") == 1:
             require(type(entry.get("replays")) is int and entry["replays"] == entry["rounds"],
                     "expected one CUDA replay per round")
@@ -113,7 +122,9 @@ def verify(path, require_day=False):
     # Original stress records used two ordinary streams.
     replay = meta.get("replay", False)
     require(type(replay) is bool, "invalid replay metadata")
-    check_setup(ready, seconds, meta["interval"], replay)
+    dense128 = meta.get("dense128", False)
+    require(type(dense128) is bool, "invalid dense128 metadata")
+    check_setup(ready, seconds, meta["interval"], replay, dense128)
     require(len(updates) == (seconds + meta["interval"] - 1) // meta["interval"],
             "wrong checkpoint count")
     prev = {"elapsed_ns": 0, "rounds": 0}
@@ -132,6 +143,8 @@ def verify(path, require_day=False):
                 seconds=round(end["elapsed_ns"] / 1e9, 4), checkpoints=len(updates),
                 cpu_requests=end["rounds"], gpu_requests=end["rounds"] * 2,
                 replay_requests=end["rounds"] if replay else 0,
+                dense128_requests=sum(t["rounds"] * 2 for t, flag in
+                                      zip(prev["totals"], ready.get("dense128", [])) if flag),
                 checked=end["checked"], host_bytes=ready["host_bytes"],
                 device_bytes=ready["device_bytes"], peak_rss=status["peak_rss"],
                 warmed_rss_growth=status["peak_rss"] - ready["peak_rss"])
@@ -152,7 +165,7 @@ def run(args):
 
         digest = hashlib.sha256(worker.read_bytes()).hexdigest()
         record(dict(event="start", seconds=seconds, interval=interval, revision=revision,
-                    worker_sha256=digest, os=platform.platform(), replay=True,
+                    worker_sha256=digest, os=platform.platform(), replay=True, dense128=True,
                     rss_limit=RSS_LIMIT, growth_limit=RSS_GROWTH))
         first = time.monotonic_ns()
         flags = subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
@@ -178,7 +191,7 @@ def run(args):
                     record(row)
                     require(end is None, "data after completion")
                     if ready is None:
-                        check_setup(row, seconds, interval, replay=True)
+                        check_setup(row, seconds, interval, replay=True, dense128=True)
                         ready = row
                     elif row["event"] == "progress":
                         check_progress(row, ready, prev)

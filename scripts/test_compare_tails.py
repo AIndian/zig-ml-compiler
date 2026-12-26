@@ -74,7 +74,8 @@ class CompareTails(unittest.TestCase):
                 compare_tails.main()
             self.assertEqual(exit_.exception.code, 1)
 
-    def test_alternating_pairs_keep_group_sizes_and_require_both_paths(self):
+    @staticmethod
+    def pair_rows():
         rows = []
         for kind, m, k, mode in [("sweep", 1, 128, "queued"), ("sweep", 16, 128, "queued"),
                                  ("sweep", 64, 128, "host"), ("sweep", 64, 2048, "resident"),
@@ -87,6 +88,10 @@ class CompareTails(unittest.TestCase):
                 rows.append(dict(case=dict(kind=kind, m=m, k=k, n=k), gpu={}, mode=mode,
                                  warmups=20, checked=m*k, pair=pair, position=position,
                                  replay=replay, calls_per_sample=group, wall_ns=timing, event_ns=timing))
+        return rows
+
+    def test_alternating_pairs_keep_group_sizes_and_require_both_paths(self):
+        rows = self.pair_rows()
         with redirect_stdout(StringIO()) as text:
             replay_pairs.summarize(rows)
         self.assertIn("queued | p95 | 2.000 1.000 | 2.000 1.000 | 20/20", text.getvalue())
@@ -95,3 +100,19 @@ class CompareTails(unittest.TestCase):
             replay_pairs.summarize(rows)
         with self.assertRaisesRegex(ValueError, "complete pairs"):
             replay_pairs.summarize(rows[:-1])
+
+    def test_dense128_pairs_change_only_the_kernel_and_keep_both_graphs(self):
+        rows = self.pair_rows()[:120]
+        for row in rows:
+            row.update(comparison="dense128", dense128=row["replay"], replay=True)
+        with redirect_stdout(StringIO()) as text:
+            replay_pairs.summarize(rows, dense128=True)
+        self.assertIn("cuBLASLt then packed dense128", text.getvalue())
+        self.assertIn("64x128 | host | median | 2.000 1.000 | 2.000 1.000 | 20/20", text.getvalue())
+        for field, value in (("replay", False), ("dense128", False), ("comparison", "replay")):
+            altered = rows.copy()
+            altered[2] = rows[2] | {field: value}
+            with self.subTest(field=field), redirect_stdout(StringIO()), self.assertRaises(ValueError):
+                replay_pairs.summarize(altered, dense128=True)
+        with self.assertRaisesRegex(ValueError, "complete pairs"):
+            replay_pairs.summarize(rows)

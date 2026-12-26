@@ -260,6 +260,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .prepare_ns = prepare_ns,
         .replay_prepare_ns = replay_prepare_ns,
         .replay = req.replay_enabled,
+        .dense128 = gpu.usesDense128(),
         .first_cpu_ns = first_cpu,
         .first_host_ns = first_host,
         .explicit_device_bytes = device_bytes,

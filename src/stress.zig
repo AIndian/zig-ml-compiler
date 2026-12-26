@@ -18,6 +18,9 @@ const shapes = [_]Shape{
     .{ .m = 16, .k = 128, .n = 128, .residual = true },
     .{ .m = 256, .k = 128, .n = 128, .residual = true },
     .{ .m = 64, .k = 512, .n = 512 },
+    .{ .m = 1, .k = 128, .n = 128 },
+    .{ .m = 16, .k = 128, .n = 128 },
+    .{ .m = 64, .k = 128, .n = 128 },
 };
 const warmups = 20;
 const limit = 128 * 1024 * 1024;
@@ -236,12 +239,14 @@ const Run = struct {
     fn exercise(self: *Run, io: std.Io, out: *std.Io.Writer, api: *cuda.Api, heap: *Heap, seconds: u64, interval: u64) !void {
         const alloc = heap.allocator();
         var cases: [shapes.len]Case = undefined;
+        var dense128: [shapes.len]bool = undefined;
         var built: usize = 0;
         defer for (cases[0..built]) |*case| case.deinit(alloc);
         for (&cases, shapes, 0..) |*case, s, i| {
             self.shape_index = i;
             try case.init(api, alloc, s);
             built += 1;
+            dense128[i] = case.gpu.usesDense128();
             for (0..warmups) |_| try case.run(io);
             case.totals = .{};
         }
@@ -255,6 +260,7 @@ const Run = struct {
             .seconds = seconds,
             .interval = interval,
             .shapes = shapes,
+            .dense128 = dense128,
             .warmups = warmups,
             .gpu = cases[0].gpu.info,
             .zig = @import("builtin").zig_version_string,

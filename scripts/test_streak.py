@@ -67,7 +67,7 @@ class Streak(unittest.TestCase):
         data = matrix(0)
         expected = check_streak.environment(data)
         for change in (dict(revision="b" * 40), dict(processor="other"), dict(gpus=["other"]), dict(replay=True),
-                       dict(zig="other"), dict(os="other")):
+                        dict(zig="other"), dict(os="other"), dict(dense128=True)):
             changed = data | dict(metadata=data["metadata"] | change)
             self.assertNotEqual(check_streak.environment(changed), expected)
 

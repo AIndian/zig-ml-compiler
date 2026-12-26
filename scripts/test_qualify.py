@@ -29,6 +29,28 @@ def fixture(index):
 
 
 class Matrix(unittest.TestCase):
+    def test_dense128_coverage_and_implementation_match(self):
+        data, _ = self.matrix()
+        data["metadata"]["dense128"] = True
+        for run in data["runs"]:
+            for row in run["rows"]:
+                c = row["case"]
+                enabled = c["kind"] == "sweep" and c["m"] <= 64 and c["k"] == 128
+                row["dense128"] = row["decision"]["dense128"] = enabled
+        with redirect_stdout(StringIO()):
+            qualify.summarize(data)
+        row = data["runs"][0]["rows"][2]
+        row["decision"]["dense128"] = False
+        with self.assertRaisesRegex(ValueError, "dense128 calibration"):
+            qualify.summarize(data)
+        row["dense128"] = False
+        with self.assertRaisesRegex(ValueError, "inconsistent dense128"):
+            qualify.summarize(data)
+        row = fixture(6)
+        row["dense128"] = row["decision"]["dense128"] = True
+        with self.assertRaisesRegex(ValueError, "invalid dense128"):
+            qualify.validate_case(row, qualify.CASES[6], 0)
+
     def test_graph_setup_and_selector_must_agree(self):
         row = fixture(3)
         row.update(replay=True, replay_prepare_ns=42)

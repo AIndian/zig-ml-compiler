@@ -7,17 +7,17 @@ import unittest
 import soak
 
 
-def sample():
+def sample(cases=soak.SHAPES):
     yield dict(event="start", seconds=3, interval=2, revision="test", worker_sha256="fixture")
     memory = dict(host_bytes=100, device_bytes=200, peak_rss=400)
-    shapes = [dict(m=m, k=k, n=n, residual=r) for m, k, n, r in soak.SHAPES]
+    shapes = [dict(m=m, k=k, n=n, residual=r) for m, k, n, r in cases]
     yield dict(event="ready", seconds=3, interval=2, shapes=shapes, cpu_per_round=1,
                cuda_per_round=2, warmups=20, selection="explicit", precision="fp32",
                limit_per_backend=soak.LIMIT, **memory)
     for t in (2, 3):
         totals = [dict(rounds=t, checked=t*m*n*3, cpu_ns=t, cuda_event_ns=t,
-                       concurrent_wall_ns=t) for m, _, n, _ in soak.SHAPES]
-        counts = dict(rounds=t*5, checked=sum(x["checked"] for x in totals), elapsed_ns=t*10**9)
+                       concurrent_wall_ns=t) for m, _, n, _ in cases]
+        counts = dict(rounds=t*len(cases), checked=sum(x["checked"] for x in totals), elapsed_ns=t*10**9)
         yield dict(event="progress", totals=totals, **counts, **memory)
     yield dict(event="complete", error_name=None, host_outstanding_bytes=0, device_outstanding_bytes=0,
                fallbacks=0, device_allocations=1, pinned_allocations=1, peak_rss=400, **counts)
@@ -60,6 +60,18 @@ class Evidence(unittest.TestCase):
             self.verify(rows)
         del rows[0]["replay"], rows[1]["replay_per_round"]
         with self.assertRaisesRegex(ValueError, "missing CUDA replay policy"):
+            self.verify(rows)
+
+    def test_dense128_worker_must_use_the_packed_path_on_all_three_batches(self):
+        rows = list(sample(soak.SHAPES + soak.DENSE128))
+        rows[0].update(replay=True, dense128=True)
+        rows[1].update(replay_per_round=1, dense128=[False]*5 + [True]*3)
+        for row in rows[2:4]:
+            for t in row["totals"]:
+                t["replays"] = t["rounds"]
+        self.assertEqual(self.verify(rows)["dense128_requests"], 18)
+        rows[1]["dense128"][-1] = False
+        with self.assertRaisesRegex(ValueError, "dense128 coverage"):
             self.verify(rows)
 
     def test_integrity(self):

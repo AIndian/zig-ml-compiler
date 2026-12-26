@@ -37,7 +37,7 @@ def environment(data):
                         and qualify.normal_schedule(run["scheduling"]), "inconsistent or restricted scheduling")
         qualify.require(all("mode_order" in row for row in run["rows"]), "missing timing order")
     return (meta["revision"], meta["os"], meta["zig"], meta["processor"], meta["gpus"],
-            gpu, worker["scheduling"], qualify.uses_replay(data))
+            gpu, worker["scheduling"], (qualify.uses_replay(data), meta.get("dense128")))
 
 
 def check_samples(data, seen):
