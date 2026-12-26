@@ -2,6 +2,8 @@
 
 December 25, 2026 · [Measured source](https://github.com/AIndian/zig-ml-compiler/tree/6df8df4) · [Earlier regressions](GPU_TAILS.md#new-regressions) · [Qualification procedure](../docs/QUALIFICATION.md#performance-qualification)
 
+See the [follow-up measurements](POOLED_P95.md) for the four GPU regressions, pooled percentiles and paired tests of the next build.
+
 **The three targeted GPU timings cleared the repeated-regression check.** The median of the three per-run measurements fell 14.5% for queued p95 at batch 1, 21.2% for queued p95 at batch 16 and 25.5% for host median at batch 64. Automatic dispatch passed **75/75, 74/75 and 73/75** trials under normal scheduling. All three runs passed both large GPU throughput checks.
 
 **Production remains on hold.** Each target exceeded its original limit in one run. Pooling all samples gives worse queued p95 at both small batches. Four other GPU timings also regressed relative to the last series. Those findings warrant dedicated-hardware investigation before release.

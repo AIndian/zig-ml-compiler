@@ -1,6 +1,6 @@
 # Qualifying a Zig ML build
 
-A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [width-128 report](../benchmarks/WIDTH128.md) covers the latest latency trials. The [earlier matrix](../benchmarks/MATRIX.md) describes the diagnostic runs. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
+A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [GPU p95 report](../benchmarks/POOLED_P95.md) covers the latest latency trials. The [earlier matrix](../benchmarks/MATRIX.md) describes the diagnostic runs. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
 
 ## Tested configurations
 
@@ -59,7 +59,7 @@ The [Zig worker](../src/stress.zig) prepares eight constant models and warms eac
 
 Each group submits two requests to different CUDA streams with separate page-locked output buffers. The first uses ordinary dispatch. The second replays a request-local graph prepared before warmup. A single host thread runs a third prediction on the CPU, then waits for both CUDA streams, alternating the wait order. The three requests use different inputs from a rotation of four. This tests multiple outstanding requests. It does not require simultaneous kernel execution or exercise concurrent host threads.
 
-The [supervisor](../scripts/soak.py) requires one verified replay per round on each shape at every checkpoint. New runs fail if replay cannot be initialized. Historical logs with two ordinary streams still verify and report zero replay requests. The worker also reports the kernel selected for each model. The new stress check requires the packed kernel for all three non-residual 128-wide models. The verifier recognizes older five-model runs without attributing packed kernel coverage to them.
+The [supervisor](../scripts/soak.py) requires one verified replay per round on each shape at every checkpoint. New runs fail if replay cannot be initialized. Historical logs with two ordinary streams still verify and report zero replay requests. The worker also reports the kernel selected for each model. The new stress check requires the packed kernel for all three non-residual 128-wide models and the batch-16 residual. The larger residual must still use the general path. The `residual128_requests` total is part of `dense128_requests`. The verifier recognizes earlier eight-model runs without residual fusion and five-model runs without attributing packed kernel coverage to them.
 
 Before each group, the worker fills output buffers with NaNs to catch partial writes. A separate integer calculation builds expected answers once. Inputs use multiples of 1/16, weights and biases use multiples of 1/64, and the dot products fit exactly in binary32. The worker checks **every element** on CPU and GPU. One mismatch fails the run. This workload complements the randomized, cancellation and ONNX validation tests.
 
@@ -75,7 +75,7 @@ Before each group, the worker fills output buffers with NaNs to catch partial wr
 
 Start with `zig build qualify -Dcuda=true -Doptimize=fast -- 0 --smoke` to check the device and all 22 cases. This short run uses two warmups and 50 calls per mode. The evidence collector rejects smoke data.
 
-Use a clean checkout, an idle machine with `nvidia-smi` available and a fresh file for each run. Collect three standard matrices in sequence and verify them together. See the [width-128 report](../benchmarks/WIDTH128.md) for the measured results.
+Use a clean checkout, an idle machine with `nvidia-smi` available and a fresh file for each run. Collect three standard matrices in sequence and verify them together. See the [GPU p95 report](../benchmarks/POOLED_P95.md) for the measured results.
 
 ```sh
 python -B benchmarks/qualify.py matrix-1.json --processes 5
@@ -88,7 +88,11 @@ The [collector](../benchmarks/qualify.py) verifies the complete workload and sam
 
 Explicit GPU warm timings now use [request replay](CUDA.md#replaying-a-request). The first host prediction remains uncaptured. The worker records `replay_prepare_ns` separately and verifies each prediction block after enabling replay. The explicit host path still uses caller buffers. The direct cuBLASLt control still bypasses the graph. Capture costs, first requests and sustained latency should be compared separately.
 
-The `dense128` field records the actual [packed kernel](CUDA.md#small-128-wide-dense-layers) choice in each row. It must agree with the automatic GPU candidate, and all workers and matrices in the series must agree on use of the kernel for eligible cases. The current sweep has four eligible batches at width 128. Other workloads still use the original GPU path. Historical data without the field remains readable.
+The `dense128` field records the actual [packed kernel](CUDA.md#small-128-wide-dense-layers) choice in each row. It must agree with the automatic GPU candidate, and all workers and matrices in the series must agree on use of the kernel for eligible cases. The current sweep has four eligible batches at width 128. The `residual128` flag identifies packed execution on the 16 × 128 residual and must be false everywhere else. Historical data without the field remains readable.
+
+For packed models, `queued_replay` records [queued submission](CUDA.md#queuing-repeated-resident-calls). All 50 resident API calls per queued sample still execute, with the same input, output, timing boundary and completion wait. The first launch is immediate. Six graph launches each issue eight kernels, then one final launch handles the remainder. This changes host submission costs. Historical matrices used one host launch per call. Single-call measurements and automatic host calibration do not combine launches.
+
+The explicit GPU model uses `tune_latency` for products with 2²⁹ to fewer than 2³² multiply-adds in the large and sweep cases. This covers the 1,024 square and batch 256 at width 2,048. For these cases, the verifier recomputes the 5% shortlist and selects the lowest median of three single-call CUDA event p95 values, breaking ties by grouped median and candidate order. The verifier checks each finalist’s three windows against the stored median and preserves compatibility with earlier one-window data. The direct control uses the same tuned algorithm as the resident request. The 4,096 square keeps the grouped median rule. Automatic calibration keeps its default heuristic, and its warm latency is compared with the faster of CPU and the explicitly prepared GPU. Preparation is timed separately.
 
 The selector calibrates on separate inputs. For each shape and process, divide the automatic median by the lower of the CPU and host-to-host GPU medians. A ratio at or below 1.10 passes. The `--release` option requires all the following conditions.
 
@@ -110,6 +114,8 @@ python -B benchmarks/compare_tails.py --before old-1.json old-2.json old-3.json 
 
 For every GPU and automatic mode, the tool pools the five processes in each run, computes the median and 95th percentile (p95), and uses the median of three per-run statistics as the reference. All three new values must exceed the reference by more than 5% for the median or 10% for p95 to flag a regression. It also reports CUDA event times when available. A queued sample averages 50 calls. Its p95 describes those group averages.
 
+The comparison also combines the raw samples from all 15 workers per revision, then computes pooled wall and event statistics and the percentage change in wall time. One worker contributes 1/15 of the observations, enough to move pooled p95. The repeated-regression rule still uses the three separate run values. Inspect both measures when deciding whether a fix is robust.
+
 Use `--all` for the full comparison. With `--enforce`, exit code 1 indicates a repeated regression. Invalid evidence returns code 2. Passing this comparison and passing the [three-run release check](../benchmarks/check_streak.py) answer different questions. Investigate each flag before release.
 
 ### Paired dispatch checks
@@ -129,6 +135,27 @@ To isolate the kernel choice, alternate two graph-enabled requests, one with cuB
 ```sh
 ./zig-out/bin/replay-pairs --dense128 > kernels.jsonl
 python -B benchmarks/replay_pairs.py kernels.jsonl --dense128
+```
+
+To compare a cuBLASLt product and separate shortcut add with a single residual kernel, use the following commands. Both paths use graph replay. The worker covers host, resident and queued requests at batch 16 and width 128.
+
+```sh
+./zig-out/bin/replay-pairs --residual128 > residual.jsonl
+python -B benchmarks/replay_pairs.py --residual128 residual.jsonl
+```
+
+To isolate [latency tuning](CUDA.md), compare grouped tuning against single-call tuning for 1024 square, and the first heuristic against single-call tuning for batch 256 at width 2048. Both square modes reuse the same two prepared models. The direct control calls cuBLASLt directly and the resident paths use replay. The verifier checks selection, workspace, pairing and consistent reuse across blocks.
+
+```sh
+./zig-out/bin/replay-pairs --latency > tuning.jsonl
+python -B benchmarks/replay_pairs.py --latency tuning.jsonl
+```
+
+To isolate host submission overhead, compare 50 separate graph launches with the same 50 kernel executions using the queue. The five cases cover all packed workloads in the matrix.
+
+```sh
+./zig-out/bin/replay-pairs --queue > queue.jsonl
+python -B benchmarks/replay_pairs.py --queue queue.jsonl
 ```
 
 ### Investigating timing order
