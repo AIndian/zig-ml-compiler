@@ -5,14 +5,14 @@ from pathlib import Path
 from statistics import median
 
 if __package__:
-    from .qualify import require, stats, validate_tuning
+    from .qualify import require, stats, validate_submission, validate_tuning
 else:
-    from qualify import require, stats, validate_tuning
+    from qualify import require, stats, validate_submission, validate_tuning
 
 
-def validate_latency(row, kind, candidate, split_k=False):
-    single = split_k or candidate
-    require(row.get("comparison") == ("split_k" if split_k else "latency") and row.get("dense128") is False
+def validate_latency(row, kind, candidate, comparison):
+    single = comparison != "latency" or candidate
+    require(row.get("comparison") == comparison and row.get("dense128") is False
             and row.get("residual128") is False and row.get("fused") is True
             and row.get("tune") is (kind == "large") and row.get("tune_latency") is single,
             "wrong tuning policy or fused epilogue")
@@ -22,10 +22,7 @@ def validate_latency(row, kind, candidate, split_k=False):
     report = row["tuning"]
     if kind == "large" or single:
         validate_tuning(row, single)
-        index = report.get("split_k_index")
-        require((not split_k or "split_k_index" in report)
-                and (index is None or split_k and candidate and type(index) is int
-                     and 0 < index == report["count"] - 1), "invalid split-K candidate")
+        require(comparison == "latency" or "split_k_index" in report, "missing split-K evidence")
         ids = report.get("ids", [])
         require(len(ids) >= report["count"] and ids[report["selected"]] == row["algorithm_id"],
                 "wrong algorithm ID")
@@ -34,8 +31,9 @@ def validate_latency(row, kind, candidate, split_k=False):
     return row["algorithm_id"], row["workspace_bytes"], report
 
 
-def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=False, split_k=False, additional=()):
-    require(sum((dense128, residual128, latency, queue, split_k)) <= 1, "specify one comparison")
+def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=False, split_k=False,
+              submission=False, additional=()):
+    require(sum((dense128, residual128, latency, queue, split_k, submission)) <= 1, "specify one comparison")
     cases = [("sweep", 1, 128, "queued"), ("sweep", 16, 128, "queued"),
              ("sweep", 64, 128, "host"), ("sweep", 64, 2048, "resident"),
              ("residual", 16, 128, "host"), ("residual", 16, 128, "resident")]
@@ -46,7 +44,7 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
     elif latency:
         cases = [("large", 1024, 1024, "direct"), ("large", 1024, 1024, "resident"),
                  ("sweep", 256, 2048, "resident")]
-    elif split_k:
+    elif split_k or submission:
         cases = [("sweep", 256, 2048, "resident")]
     elif queue:
         cases = [("sweep", m, 128, "queued") for m in (1, 4, 16, 64)]
@@ -58,7 +56,10 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
         fingerprint = tuple(tuple(row["wall_ns"]) for row in report)
         require(fingerprint not in fingerprints, "reused wall samples")
         fingerprints.add(fingerprint)
-    if split_k:
+    if submission:
+        print("Microseconds per call, local then adaptive submission on the same tuned model. "
+              "Wins count lower adaptive wall times per pair.")
+    elif split_k:
         print("Microseconds per call, latency tuning first without and then with the split-K option. "
               "Pooled timings and paired changes include fallback. Wins count only pairs that used split-K.")
     elif queue:
@@ -85,15 +86,27 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
             require(row["case"] == dict(kind=kind, m=m, k=width, n=width) and row["mode"] == mode
                     and row["gpu"] == rows[0]["gpu"] and row["checked"] == m * width,
                     "wrong case, device or output count")
-            replay = mode != "direct" and (latency or split_k or dense128 or residual128 or queue or candidate)
+            replay = mode != "direct" and (latency or split_k or submission or dense128 or residual128 or queue or candidate)
             require(row["pair"] == pair and row["position"] == position and row["replay"] is replay,
                     "wrong pair order")
             # Older pairs predate combined submissions. New queue comparisons
             # must record the actual graph state even on the baseline side.
-            require(row.get("queued_replay", None if queue or split_k else False) is (queue and candidate),
+            require(row.get("queued_replay", None if queue or split_k or submission else False) is (queue and candidate),
                     "wrong queued replay path")
-            require(row.get("split_k_enabled", None if split_k else False) is (split_k and candidate),
+            require(row.get("split_k_enabled", False) is (submission or (split_k and candidate))
+                    and (not split_k or "split_k_enabled" in row),
                     "wrong split-K policy")
+            if submission:
+                require(type(row.get("idle_ms")) is int and row["idle_ms"] == (10 if pair % 4 < 2 else 0)
+                        and "submission" in row, "missing submission evidence or wrong idle interval")
+                record = row["submission"]
+                validate_submission(record, (pair + 1) * 1020 if candidate else 0)
+                if candidate and pair:
+                    previous = blocks[1][-1]["submission"]
+                    require(all(0 <= record[k] - previous[k] <= 1020 for k in record),
+                            "invalid submission counter progression")
+            else:
+                require(row.get("submission") is None and row.get("idle_ms", 0) == 0, "unexpected submission probe")
             if queue:
                 require(row.get("comparison") == "queue" and row.get("dense128") is True
                         and row.get("residual128") is (kind == "residual") and row.get("fused") is True
@@ -101,10 +114,12 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
                         and "tuning" in row and row["tuning"] is None and row.get("algorithm_id") == -1
                         and type(row.get("workspace_bytes")) is int and row["workspace_bytes"] == 0,
                         "queued replay requires the same packed kernel")
-            elif latency or split_k:
-                selection = validate_latency(row, kind, candidate, split_k)
-                # Both square modes use the same prepared model in a process.
-                key = j // 40, kind, candidate
+            elif latency or split_k or submission:
+                comparison = "submission" if submission else "split_k" if split_k else "latency"
+                selection = validate_latency(row, kind, candidate, comparison)
+                # Both submission paths share one model. For the latency
+                # experiment, the two square modes share a model per side.
+                key = j // 40, kind, candidate and not submission
                 require(selections.setdefault(key, selection) == selection, "algorithm changed after preparation")
             elif residual128:
                 require(row.get("comparison") == "residual128" and row.get("dense128") is candidate
@@ -127,6 +142,11 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
                 require(len(values) * group == 1000 and all(type(v) is int and v > 0 for v in values),
                         "invalid samples")
             blocks[candidate].append(row)
+        if submission:
+            # Only the final snapshot per process contributes to totals.
+            final = [row["submission"] for row in blocks[1] if row["pair"] == 19]
+            print("Adaptive totals including warmups", *(f"{key}={sum(r[key] for r in final)}"
+                  for key in ("local_calls", "worker_calls", "switches", "slow_starts")))
         if split_k:
             # One immutable choice per process, repeated for all 20 pairs.
             tuned = [selections[j, kind, True][2] for j in range(len(reports))]
@@ -154,7 +174,8 @@ if __name__ == "__main__":
     mode.add_argument("--latency", action="store_true", help="Compare prior cuBLASLt selection and single-call tuning")
     mode.add_argument("--queue", action="store_true", help="Compare single and queued replay of packed kernels")
     mode.add_argument("--split-k", action="store_true", help="Compare latency tuning without and with split-K")
+    mode.add_argument("--submission", action="store_true", help="Compare local and adaptive resident submission")
     args = parser.parse_args()
     first, *others = [[json.loads(line) for line in path.read_bytes().splitlines()] for path in args.reports]
     summarize(first, dense128=args.dense128, residual128=args.residual128, latency=args.latency,
-              queue=args.queue, split_k=args.split_k, additional=others)
+              queue=args.queue, split_k=args.split_k, submission=args.submission, additional=others)

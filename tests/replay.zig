@@ -5,6 +5,127 @@ const cuda = ml.cuda;
 const same = std.testing.expectEqualSlices;
 const fails = std.testing.expectError;
 
+test "adaptive resident hands off one replay after slow starts and finishes on the caller" {
+    const Probe = struct {
+        const H = ?*anyopaque;
+        var original: *const cuda.Api = undefined;
+        var caller: std.Thread.Id = undefined;
+        var starts: usize = 0;
+        var ends: usize = 0;
+        var launches: usize = 0;
+        var remote_launches: usize = 0;
+        var waits: usize = 0;
+        var start_event: H = null;
+
+        // Only one thread may access the request at a time. The two events
+        // in Resident synchronize the counters as well as the request.
+        fn record(event: H, stream: H) callconv(.c) c_int {
+            if (event == start_event) {
+                starts += 1;
+                if (starts <= 2) {
+                    const clock = std.Io.Clock.awake;
+                    const then = clock.now(std.testing.io);
+                    while (then.durationTo(clock.now(std.testing.io)).toNanoseconds() < 30_000)
+                        std.atomic.spinLoopHint();
+                }
+            } else {
+                if (std.Thread.getCurrentId() != caller) return 709;
+                ends += 1;
+            }
+            return original.cudaEventRecord(event, stream);
+        }
+        fn launch(exec: H, stream: H) callconv(.c) c_int {
+            launches += 1;
+            if (std.Thread.getCurrentId() != caller) remote_launches += 1;
+            return original.graphs.?.cudaGraphLaunch(exec, stream);
+        }
+        fn wait(event: H) callconv(.c) c_int {
+            if (std.Thread.getCurrentId() != caller) return 709;
+            waits += 1;
+            return original.cudaEventSynchronize(event);
+        }
+    };
+    const Model = ml.compile(.{ .rows = 1, .cols = 2 }, &.{.{ .matmul = .{ .rows = 2, .cols = 2 } }});
+    var api = try cuda.Api.open();
+    defer api.close();
+    var hooks = api;
+    var d: cuda.Diagnostic = .{};
+    var model = try cuda.prepare(&hooks, Model.plan, &.{ 2, 0, 0, 3 }, .{}, &d);
+    defer model.deinit();
+    var req = try model.request(&d);
+    defer req.deinit();
+    var resident: cuda.Resident(@TypeOf(req)) = .{};
+    try fails(error.NotInitialized, resident.run());
+    try fails(error.GraphNotCaptured, resident.init(&req, std.testing.io));
+    try req.enableReplay();
+    try req.begin();
+    try fails(error.RequestBusy, resident.init(&req, std.testing.io));
+    try req.finish();
+
+    Probe.original = &api;
+    Probe.caller = std.Thread.getCurrentId();
+    Probe.start_event = req.start;
+    hooks.cudaEventRecord = Probe.record;
+    hooks.cudaEventSynchronize = Probe.wait;
+    hooks.graphs.?.cudaGraphLaunch = Probe.launch;
+    try resident.init(&req, std.testing.io);
+    defer resident.deinit();
+    try fails(error.AlreadyInitialized, resident.init(&req, std.testing.io));
+    for (1..5) |i| {
+        const v: f32 = @floatFromInt(i);
+        try req.upload(&.{ v, -v });
+        try resident.run();
+        _ = try req.elapsedNs();
+        var out: [2]f32 = undefined;
+        try req.download(&out);
+        try same(f32, &.{ v * 2, -v * 3 }, &out);
+        try std.testing.expect(Probe.starts == i and Probe.ends == i and Probe.waits == i and Probe.launches == i);
+        try std.testing.expect(Probe.remote_launches == @as(usize, @intFromBool(i >= 3)));
+    }
+    try std.testing.expect(resident.stats.switches == 1 and resident.stats.worker_calls == 1 and resident.stats.local_calls == 3);
+    resident.deinit();
+    try fails(error.NotInitialized, resident.run());
+}
+
+test "resident worker joins on initialization failure and propagates a failed replay without retry" {
+    const Fault = struct {
+        var calls: usize = 0;
+        fn reject(_: ?*anyopaque) callconv(.c) c_int {
+            return 201;
+        }
+        fn fail(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+            calls += 1;
+            return 709;
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    var hooks = api;
+    var d: cuda.Diagnostic = .{};
+    const Model = ml.compile(.{ .rows = 1, .cols = 2 }, &.{.{ .matmul = .{ .rows = 2, .cols = 2 } }});
+    var model = try cuda.prepare(&hooks, Model.plan, &.{ 2, 0, 0, 3 }, .{}, &d);
+    defer model.deinit();
+    var req = try model.request(&d);
+    defer req.deinit();
+    try req.upload(&.{ 1, 2 });
+    try req.enableReplay();
+    var resident: cuda.Resident(@TypeOf(req)) = .{};
+    defer resident.deinit();
+    hooks.cuCtxSetCurrent = Fault.reject;
+    try fails(error.CudaDriverFailure, resident.init(&req, std.testing.io));
+    try std.testing.expect(d.status == 201 and resident.thread == null);
+    hooks.cuCtxSetCurrent = api.cuCtxSetCurrent;
+    hooks.graphs.?.cudaGraphLaunch = Fault.fail;
+    try resident.init(&req, std.testing.io);
+    resident.remote = true;
+    try fails(error.CudaRuntimeFailure, resident.run());
+    try std.testing.expect(d.status == 709 and Fault.calls == 1);
+    try fails(error.RequestFailed, resident.run());
+    try std.testing.expect(Fault.calls == 1);
+    var out: [2]f32 = undefined;
+    try fails(error.RequestFailed, req.download(&out));
+}
+
 test "automatic replay keeps warmup data private and routes only matching transfers" {
     const Model = ml.compile(.{ .rows = 1, .cols = 2 }, &.{.{ .matmul = .{ .rows = 2, .cols = 2 } }});
     var api = try cuda.Api.open();

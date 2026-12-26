@@ -147,6 +147,53 @@ class SplitKPairs(unittest.TestCase):
             replay_pairs.summarize(rows, split_k=True)
 
 
+def submission_rows(ns=1000):
+    rows = split_k_rows(ns=ns)
+    for row in rows:
+        candidate = row["split_k_enabled"]
+        blocks = row["pair"] + 1
+        record = dict(local_calls=1019*blocks, worker_calls=blocks, switches=blocks, slow_starts=3*blocks)
+        row.update(comparison="submission", tuning=rows[1]["tuning"], workspace_bytes=8 << 20,
+                   split_k_enabled=True, idle_ms=10 if row["pair"] % 4 < 2 else 0,
+                   submission=record if candidate else None)
+    return rows
+
+
+class SubmissionPairs(unittest.TestCase):
+    def test_count_final_snapshots_per_process_and_keep_all_samples(self):
+        with redirect_stdout(StringIO()) as text:
+            replay_pairs.summarize(submission_rows(), submission=True, additional=[submission_rows(3000)])
+        self.assertIn("local_calls=40760 worker_calls=40 switches=40 slow_starts=120", text.getvalue())
+        self.assertIn("256x2048 | resident | p95 | 2.000 3.000 | 2.000 1.000 | 20/40", text.getvalue())
+
+    def test_reject_missing_evidence_wrong_path_and_asymmetric_idle(self):
+        rows = submission_rows()
+        for index, field, value in ((0, "submission", rows[1]["submission"]), (1, "submission", None),
+                                    (2, "submission", rows[1]["submission"]), (1, "idle_ms", 0),
+                                    (4, "idle_ms", 10), (2, "idle_ms", False), (0, "split_k_enabled", False),
+                                    (1, "queued_replay", True), (0, "replay", False), (0, "tune_latency", False),
+                                    (1, "comparison", "split_k")):
+            altered = rows.copy()
+            altered[index] = rows[index] | {field: value}
+            with self.subTest(index=index, field=field), redirect_stdout(StringIO()), self.assertRaises(ValueError):
+                replay_pairs.summarize(altered, submission=True)
+        del rows[0]["submission"]
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "missing submission"):
+            replay_pairs.summarize(rows, submission=True)
+
+    def test_require_shared_tuning_and_monotone_counters(self):
+        rows = submission_rows()
+        for row in rows:
+            if row["submission"] is not None:
+                row["tuning"] = row["tuning"] | {"median_ns": [1001, 1050]}
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "algorithm changed"):
+            replay_pairs.summarize(rows, submission=True)
+        rows = submission_rows()
+        rows[1]["submission"]["slow_starts"] = 9
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "counter progression"):
+            replay_pairs.summarize(rows, submission=True)
+
+
 def queue_rows():
     rows = []
     for kind, m in (("sweep", 1), ("sweep", 4), ("sweep", 16), ("sweep", 64), ("residual", 16)):

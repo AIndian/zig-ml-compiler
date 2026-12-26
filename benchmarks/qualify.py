@@ -55,6 +55,20 @@ def latency_case(case):
     return kind in ("large", "sweep") and 2**29 <= m*k*n < 2**32
 
 
+def validate_submission(record, expected):
+    if not expected:
+        require(record is None, "unexpected adaptive submission")
+        return
+    fields = {"local_calls", "worker_calls", "switches", "slow_starts"}
+    require(isinstance(record, dict) and record.keys() == fields
+            and all(type(n) is int and n >= 0 for n in record.values()), "invalid submission counters")
+    # Two slow local starts arm exactly one handoff. The last may be pending.
+    switches, workers = record["switches"], record["worker_calls"]
+    require(record["local_calls"] + workers == expected and workers <= switches <= workers + 1
+            and 2 * switches <= record["local_calls"] and 2 * switches <= record["slow_starts"] <= expected,
+            "inconsistent submission totals")
+
+
 def validate_tuning(row, latency):
     t = row["tuning"]
     require(isinstance(t, dict), "missing cuBLASLt tuning")
@@ -120,6 +134,12 @@ def validate_case(row, case, rep, balanced=False):
     schedule = execution_order(order, balanced and kind == "sweep")
     require(row.get("mode_order", None if balanced else order) == schedule,
             "missing or incorrect timing block order")
+    if "submission" in row or "submission_threads" in row:
+        # Only single resident calls use the helper. Each balanced block warms up separately.
+        expected = 1000 + row["warmups"] * schedule.count("resident") if latency_case(case) else 0
+        require("submission" in row and type(row.get("submission_threads")) is int
+                and row["submission_threads"] == (2 if expected else 1), "incorrect submission threads")
+        validate_submission(row["submission"], expected)
     for result in row["results"]:
         mode = result["mode"]
         group = 50 if mode == "queued" or (mode == "cpu" and m <= 3 and k < 128) else 1
@@ -224,7 +244,7 @@ def collect(zig, repetitions, balanced=False):
                        "benchmarks/qualify.py", "benchmarks/cuda_collect.py"), "commit the sources first")
     meta = dict(revision=output("git", "rev-parse", "HEAD"), os=platform.platform(), zig=output(zig, "version"),
                 processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced, replay=True,
-                tune_latency=True, latency_windows=3, queued_replay=True, split_k=True,
+                tune_latency=True, latency_windows=3, queued_replay=True, split_k=True, adaptive_submission=True,
                 gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
@@ -315,6 +335,9 @@ def summarize(data, *, release=False):
         require(meta["queued_replay"] is True and replay and "dense128" in meta, "invalid queued replay metadata")
     if "split_k" in meta:
         require(meta["split_k"] is True and meta.get("latency_windows") == 3, "invalid split-K metadata")
+    if "adaptive_submission" in meta:
+        require(meta["adaptive_submission"] is True and replay and meta.get("tune_latency") is True,
+                "invalid adaptive submission metadata")
     calls = 0
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
@@ -322,6 +345,7 @@ def summarize(data, *, release=False):
             require(("replay" in row) == replay, "inconsistent graph replay records")
             require(("queued_replay" in row) == ("queued_replay" in meta), "inconsistent queued replay records")
             require(("split_k_enabled" in row) == ("split_k" in meta), "inconsistent split-K records")
+            require(("submission" in row) == ("adaptive_submission" in meta), "inconsistent submission records")
             require(("tune_latency" in row) == ("tune_latency" in meta)
                     and row.get("tune_latency", False) is (meta.get("tune_latency", False) and latency_case(case)),
                     "inconsistent latency tuning records")

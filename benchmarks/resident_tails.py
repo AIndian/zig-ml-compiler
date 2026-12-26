@@ -79,6 +79,7 @@ def report(paths, confirmation=()):
     print("Run.worker Calls WallP95 EventP95 P95(wall-event) WallOver BothOver LongestWallStreak WallP95Status")
     # The historical flag is defined for a fixed set of three matrices.
     # Report it separately for each set, even when the pooled result differs.
+    below = 0
     for start in range(0, len(runs), 3):
         group = runs[start:start + 3]
         p95s = []
@@ -88,20 +89,27 @@ def report(paths, confirmation=()):
             p95s.append(display(f"Run{i}", workers))
         display("Pooled", [worker for workers in group for worker in workers])
         print("Repeated wall p95 regression", "YES" if min(p95s) > LIMIT_NS else "NO")
+        below += sum(p95 < LIMIT_NS for p95 in p95s)
     if confirmation:
         display("Combined", [worker for workers in runs for worker in workers])
+    print(f"Matrix wall p95 strictly below {LIMIT_NS/1000:.3f} us {below}/{len(runs)}")
+    return passed == below == len(runs)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", type=Path, nargs=3)
     parser.add_argument("--confirm", type=Path, nargs=3, default=(),
                         help="Additional series from the same build and environment")
-    args = parser.parse_args()
+    parser.add_argument("--require-below-limit", action="store_true",
+                        help="Require every matrix to pass release checks and have resident wall p95 below 69.08 us")
+    args = parser.parse_args(argv)
     try:
-        report(args.files, args.confirm)
+        passed = report(args.files, args.confirm)
     except (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, ArithmeticError) as exc:
         parser.error(f"Invalid evidence: {exc}")
+    if args.require_below_limit and not passed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

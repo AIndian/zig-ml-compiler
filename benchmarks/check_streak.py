@@ -39,7 +39,8 @@ def environment(data):
     return (meta["revision"], meta["os"], meta["zig"], meta["processor"], meta["gpus"],
             gpu, worker["scheduling"], (qualify.uses_replay(data), meta.get("dense128"),
                                         meta.get("residual128"), meta.get("tune_latency"),
-                                        meta.get("latency_windows"), meta.get("queued_replay"), meta.get("split_k")))
+                                        meta.get("latency_windows"), meta.get("queued_replay"), meta.get("split_k"),
+                                        meta.get("adaptive_submission")))
 
 
 def check_samples(data, seen):

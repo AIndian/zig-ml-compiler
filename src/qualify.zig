@@ -152,6 +152,9 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
     // The first resident enqueue remains immediate. Each further group of
     // eight calls can share a host submission, still executing eight kernels.
     if (gpu.usesDense128()) try req.enableQueuedReplay();
+    var resident: cuda.Resident(@TypeOf(req)) = .{};
+    defer resident.deinit();
+    if (latency) try resident.init(&req, io);
     const replay_prepare_ns = elapsed(io, replay_start);
 
     const Auto = cuda.Auto(Model);
@@ -220,7 +223,8 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
             }
             const start = clock.now(io);
             const calls = if (j < warm) 1 else group;
-            if (gpu_time) try req.begin();
+            const adaptive = latency and mode == .resident;
+            if (gpu_time and !adaptive) try req.begin();
             for (0..calls) |_| {
                 switch (mode) {
                     .cpu => {
@@ -235,7 +239,8 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
                         std.mem.doNotOptimizeAway(y);
                     },
                     .host => try req.enqueueHost(input, y),
-                    .resident, .queued => try req.enqueue(),
+                    .resident => if (adaptive) try resident.run() else try req.enqueue(),
+                    .queued => try req.enqueue(),
                     .direct => {
                         if (s.kind != .large) unreachable;
                         try gpu.products[0].launch(api, &d, gpu.lt, req.stream, req.workspace, gpu.weights, req.input, req.output);
@@ -243,7 +248,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
                     },
                 }
             }
-            if (gpu_time) try req.finish();
+            if (gpu_time and !adaptive) try req.finish();
             const ns = elapsed(io, start);
             if (j < warm) continue;
             wall[i][offset + j - warm] = ns;
@@ -260,7 +265,9 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .zig = @import("builtin").zig_version_string,
         .optimize = @tagName(@import("builtin").mode),
         .precision = "fp32",
-        .threads = 1,
+        .threads = 1, // CPU inference stays single threaded.
+        .submission_threads = if (latency) @as(u8, 2) else 1,
+        .submission = if (latency) resident.stats else null,
         .warmups = if (smoke) @as(usize, 2) else warmups,
         .mode_order = order[0 .. blocks * modes.len],
         .open_ns = open_ns,

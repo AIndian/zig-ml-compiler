@@ -7,7 +7,7 @@ const ref = @import("bench_reference.zig");
 const clock = std.Io.Clock.awake;
 const alloc = std.heap.page_allocator;
 const Mode = enum { host, resident, queued, direct };
-const Comparison = enum { replay, dense128, residual128, latency, queue, split_k };
+const Comparison = enum { replay, dense128, residual128, latency, queue, split_k, submission };
 const pairs = 20;
 const warmups = 20;
 const calls = 1000;
@@ -29,6 +29,8 @@ fn measure(comptime s: qualification.Case, comptime modes: []const Mode, compari
     // The latency diagnostic keeps its original grouped or heuristic
     // baseline. The split-K comparison tunes latency on both requests and
     // allows only the candidate to consider the extra algorithm.
+    // Submission compares two requests on one latency-tuned model.
+    const submission = comparison == .submission;
     const split_k = comparison == .split_k;
     const latency = comparison == .latency or split_k;
     const compare_kernels = comparison == .dense128 or comparison == .residual128;
@@ -36,8 +38,8 @@ fn measure(comptime s: qualification.Case, comptime modes: []const Mode, compari
         .dense128 = comparison != .dense128,
         .residual128 = comparison != .residual128,
         .tune = s.kind == .large,
-        .tune_latency = split_k,
-        .split_k = false,
+        .tune_latency = split_k or submission,
+        .split_k = submission,
     }, &d);
     defer gpu.deinit();
     var alternate = if (compare_kernels or latency) try cuda.prepare(api, Model.plan, params, .{
@@ -51,7 +53,7 @@ fn measure(comptime s: qualification.Case, comptime modes: []const Mode, compari
         return error.ExpectedDense128Comparison;
     if (comparison == .residual128 and (!gpu.products[0].fused or !second.usesResidual128()))
         return error.ExpectedResidual128Comparison;
-    if (latency and (!gpu.products[0].fused or !second.products[0].fused))
+    if ((latency or submission) and (!gpu.products[0].fused or !second.products[0].fused))
         return error.RequiresFusedControl;
     if (comparison == .queue and (!gpu.usesDense128() or gpu.usesResidual128() != (s.kind == .residual)))
         return error.ExpectedPackedKernel;
@@ -90,29 +92,42 @@ fn measureBlocks(
     out: *std.Io.Writer,
 ) !void {
     const group = if (mode == .queued) 50 else 1;
+    const submission = mode == .resident and comparison == .submission;
+    var adaptive: cuda.Resident(@TypeOf(candidate.*)) = .{};
+    if (submission) try adaptive.init(candidate, io);
+    defer if (submission) adaptive.deinit();
     var wall: [calls / group]u64 = undefined;
     var events: [wall.len]u64 = undefined;
     for (0..pairs) |pair| {
+        // Each idle condition includes both orders of the alternating pair.
+        const idle_ms: u32 = if (submission and pair % 4 < 2) 10 else 0;
         for (0..2) |position| {
             const is_candidate = (position + pair) % 2 == 1;
+            const use_adaptive = submission and is_candidate;
             const req = if (is_candidate) candidate else baseline;
             const model = req.model;
             const product = &model.products[0];
+            // Both sides see the same idle interval before their warmups.
+            if (idle_ms != 0) try std.Io.sleep(io, .fromMilliseconds(idle_ms), .awake);
             for (0..warmups + wall.len) |i| {
                 if (i == warmups) try ref.poison(req, output);
                 const submissions: usize = if (i < warmups) 1 else group;
                 const start = clock.now(io);
-                try req.begin();
-                if (mode == .host) {
-                    try req.enqueueHost(input, output);
-                } else if (mode == .direct) {
-                    if (s.kind != .large) unreachable;
-                    try product.launch(req.api, req.diagnostic, model.lt, req.stream, req.workspace, model.weights, req.input, req.output);
-                    req.output_ready = true;
+                if (use_adaptive) {
+                    try adaptive.run();
                 } else {
-                    for (0..submissions) |_| try req.enqueue();
+                    try req.begin();
+                    if (mode == .host) {
+                        try req.enqueueHost(input, output);
+                    } else if (mode == .direct) {
+                        if (s.kind != .large) unreachable;
+                        try product.launch(req.api, req.diagnostic, model.lt, req.stream, req.workspace, model.weights, req.input, req.output);
+                        req.output_ready = true;
+                    } else {
+                        for (0..submissions) |_| try req.enqueue();
+                    }
+                    try req.finish();
                 }
-                try req.finish();
                 const elapsed = start.durationTo(clock.now(io));
                 if (i < warmups) continue;
                 wall[i - warmups] = @intCast(elapsed.toNanoseconds());
@@ -127,11 +142,13 @@ fn measureBlocks(
                 .pair = pair,
                 .position = position,
                 .comparison = comparison,
+                .idle_ms = idle_ms,
+                .submission = if (use_adaptive) adaptive.stats else null,
                 .dense128 = req.model.usesDense128(),
                 .residual128 = req.model.usesResidual128(),
                 .tune = s.kind == .large,
-                .tune_latency = comparison == .split_k or (comparison == .latency and is_candidate),
-                .split_k_enabled = comparison == .split_k and is_candidate,
+                .tune_latency = submission or comparison == .split_k or (comparison == .latency and is_candidate),
+                .split_k_enabled = submission or (comparison == .split_k and is_candidate),
                 .fused = product.fused,
                 .algorithm_id = product.algorithm_id,
                 .workspace_bytes = model.workspace_bytes,
@@ -164,13 +181,15 @@ pub fn main(init: std.process.Init) !void {
         .queue
     else if (args.len == 2 and std.mem.eql(u8, args[1], "--split-k"))
         .split_k
+    else if (args.len == 2 and std.mem.eql(u8, args[1], "--submission"))
+        .submission
     else
         return error.InvalidMode;
     var api = try cuda.Api.open();
     defer api.close();
     var buf: [8192]u8 = undefined;
     var out = std.Io.File.Writer.init(.stdout(), init.io, &buf);
-    if (comparison == .latency or comparison == .split_k) {
+    if (comparison == .latency or comparison == .split_k or comparison == .submission) {
         if (comparison == .latency)
             try measure(.{ .kind = .large, .m = 1024, .k = 1024, .n = 1024 }, &.{ .direct, .resident }, comparison, &api, init.io, &out.interface);
         try measure(.{ .kind = .sweep, .m = 256, .k = 2048, .n = 2048 }, &.{.resident}, comparison, &api, init.io, &out.interface);

@@ -131,6 +131,8 @@ pub const Api = struct {
     cudaMemcpyAsync: *const fn (Handle, Input, usize, c_int, Handle) callconv(.c) c_int,
     cudaMemsetAsync: *const fn (Handle, c_int, usize, Handle) callconv(.c) c_int,
 
+    cuStreamGetCtx: *const fn (Handle, *Handle) callconv(.c) c_int,
+    cuCtxSetCurrent: *const fn (Handle) callconv(.c) c_int,
     cuModuleLoadData: *const fn (*Handle, Input) callconv(.c) c_int,
     cuModuleGetFunction: *const fn (*Handle, Handle, [*:0]const u8) callconv(.c) c_int,
     cuLaunchKernel: *const fn (Handle, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Handle, ?[*]const Handle, ?[*]const Handle) callconv(.c) c_int,

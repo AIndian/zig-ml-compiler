@@ -29,6 +29,64 @@ def fixture(index):
 
 
 class Matrix(unittest.TestCase):
+    def test_submission_counters_include_each_resident_warmup(self):
+        counters = dict(local_calls=1019, worker_calls=1, switches=1, slow_starts=2)
+        for idx in (16, 17):
+            case = qualify.CASES[idx]
+            row = fixture(idx)
+            row.update(tune_latency=True, submission=counters, submission_threads=2)
+            with self.assertRaisesRegex(ValueError, "submission threads"):
+                qualify.validate_case(row | dict(submission_threads=1), case, 0)
+            row["tuning"]["single_p95_ns"] = [0, 8]
+            qualify.validate_case(row, case, 0)
+            for bad in (None, {}, counters | dict(extra=1), counters | dict(switches=True),
+                        counters | dict(local_calls=-1, worker_calls=1021),
+                        counters | dict(local_calls=0, worker_calls=1020),
+                        counters | dict(worker_calls=1.0), counters | dict(worker_calls=980),
+                        counters | dict(slow_starts=1), counters | dict(switches=3, slow_starts=6),
+                        counters | dict(switches=0), counters | dict(switches=3),
+                        counters | dict(slow_starts=1021)):
+                with self.subTest(idx=idx, bad=bad), self.assertRaisesRegex(ValueError, "submission"):
+                    qualify.validate_case(row | dict(submission=bad), case, 0)
+            order = [r["mode"] for r in row["results"]]
+            row["mode_order"] = qualify.execution_order(order, idx == 16)
+            if idx == 16:
+                with self.assertRaisesRegex(ValueError, "submission"):
+                    qualify.validate_case(row, case, 0, balanced=True)
+                row["submission"] = counters | dict(local_calls=1199)
+            qualify.validate_case(row, case, 0, balanced=True)
+        with self.assertRaisesRegex(ValueError, "unexpected adaptive submission"):
+            qualify.validate_case(fixture(18) | dict(submission=counters, submission_threads=1), qualify.CASES[18], 0)
+
+    def test_adaptive_submission_requires_consistent_records(self):
+        data, _ = self.matrix()
+        meta = data["metadata"]
+        meta.update(adaptive_submission=True, tune_latency=True, replay=True)
+        for run in data["runs"]:
+            for row in run["rows"]:
+                c = row["case"]
+                latency = (c["m"], c["k"]) in ((256, 2048), (1024, 1024))
+                row.update(tune_latency=latency, replay=True, replay_prepare_ns=1, submission=None)
+                row["submission_threads"] = 2 if latency else 1
+                row["decision"]["replay"] = True
+                if latency:
+                    row["submission"] = dict(local_calls=1020, worker_calls=0, switches=0, slow_starts=0)
+                    row["tuning"]["single_p95_ns"] = [0, 8]
+                elif c["kind"] != "large":
+                    row["tuning"] = None
+        with redirect_stdout(StringIO()):
+            self.assertTrue(qualify.summarize(data, release=True))
+        for change in (dict(adaptive_submission=1), dict(adaptive_submission=False), dict(replay=False)):
+            with self.assertRaisesRegex(ValueError, "submission metadata"):
+                qualify.summarize(data | dict(metadata=meta | change))
+        del meta["adaptive_submission"]
+        with self.assertRaisesRegex(ValueError, "inconsistent submission"):
+            qualify.summarize(data)
+        meta["adaptive_submission"] = True
+        del data["runs"][0]["rows"][0]["submission"]
+        with self.assertRaisesRegex(ValueError, "inconsistent submission"):
+            qualify.summarize(data)
+
     def test_split_k_candidate_requires_real_workspace_and_latency_evidence(self):
         row = fixture(16)
         t = row["tuning"]
