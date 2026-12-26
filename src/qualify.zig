@@ -149,6 +149,9 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
     // the ordinary timed groups still include events, transfers and waits.
     const replay_start = clock.now(io);
     try req.enableReplay();
+    // The first resident enqueue remains immediate. Each further group of
+    // eight calls can share a host submission, still executing eight kernels.
+    if (gpu.usesDense128()) try req.enableQueuedReplay();
     const replay_prepare_ns = elapsed(io, replay_start);
 
     const Auto = cuda.Auto(Model);
@@ -264,6 +267,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .prepare_ns = prepare_ns,
         .replay_prepare_ns = replay_prepare_ns,
         .replay = req.replay_enabled,
+        .queued_replay = req.queued_exec != null,
         .dense128 = gpu.usesDense128(),
         .residual128 = gpu.usesResidual128(),
         .first_cpu_ns = first_cpu,

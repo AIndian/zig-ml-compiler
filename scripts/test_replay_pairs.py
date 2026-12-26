@@ -1,4 +1,4 @@
-"""Offline verification of the residual kernel and latency tuning comparisons."""
+"""Offline verification of kernel, tuning and queued replay comparisons."""
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -91,3 +91,47 @@ class LatencyPairs(unittest.TestCase):
         rows[41]["tuning"]["single_p95_ns"][0] += 1
         with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "algorithm changed"):
             replay_pairs.summarize(rows, latency=True)
+
+
+def queue_rows():
+    rows = []
+    for kind, m in (("sweep", 1), ("sweep", 4), ("sweep", 16), ("sweep", 64), ("residual", 16)):
+        for index in range(40):
+            pair, position = divmod(index, 2)
+            candidate = (pair + position) % 2 == 1
+            times = [50000 if candidate else 100000] * 20
+            rows.append(dict(case=dict(kind=kind, m=m, k=128, n=128), gpu={}, mode="queued",
+                             warmups=20, checked=m*128, pair=pair, position=position,
+                             replay=True, queued_replay=candidate, comparison="queue",
+                             dense128=True, residual128=kind == "residual", fused=True,
+                             tune=False, tune_latency=False, tuning=None, algorithm_id=-1, workspace_bytes=0,
+                             calls_per_sample=50, wall_ns=times, event_ns=times))
+    return rows
+
+
+class QueuePairs(unittest.TestCase):
+    def test_per_call_statistics_for_all_packed_shapes(self):
+        with redirect_stdout(StringIO()) as text:
+            replay_pairs.summarize(queue_rows(), queue=True)
+        for case in ("sweep 1", "sweep 4", "sweep 16", "sweep 64", "residual 16"):
+            self.assertIn(f"{case}x128 | queued | p95 | 2.000 1.000 | 2.000 1.000 | 20/20", text.getvalue())
+
+    def test_require_two_replays_one_queue_and_identical_kernel(self):
+        rows = queue_rows()
+        for index, field, value in ((0, "replay", False), (0, "queued_replay", True), (2, "queued_replay", False),
+                                    (1, "dense128", False), (41, "residual128", True), (160, "residual128", False),
+                                    (0, "comparison", "dense128"), (2, "fused", False), (41, "calls_per_sample", 8),
+                                    (81, "workspace_bytes", 256), (122, "tune_latency", True)):
+            altered = rows.copy()
+            altered[index] = rows[index] | {field: value}
+            with self.subTest(index=index, field=field), redirect_stdout(StringIO()), self.assertRaises(ValueError):
+                replay_pairs.summarize(altered, queue=True)
+        del rows[0]["queued_replay"]
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "queued replay path"):
+            replay_pairs.summarize(rows, queue=True)
+
+    def test_legacy_records_cannot_hide_enabled_combining(self):
+        rows = residual_rows()
+        rows[81]["queued_replay"] = True
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "queued replay path"):
+            replay_pairs.summarize(rows, residual128=True)

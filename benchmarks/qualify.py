@@ -103,6 +103,9 @@ def validate_case(row, case, rep, balanced=False):
         require(type(row["dense128"]) is bool and
                 (not row["dense128"] or (eligible_dense128(case) or residual) and row["workspace_bytes"] == 0),
                 "invalid dense128 dispatch")
+    if "queued_replay" in row:
+        require(row.get("replay") is True and type(row["queued_replay"]) is bool and
+                row["queued_replay"] is row.get("dense128"), "invalid queued replay")
     order = common.rotate(modes(case), rep + CASES.index(case))
     require([r["mode"] for r in row["results"]] == order, "incorrect mode order")
     # The original single-block records predate explicit mode_order.
@@ -211,7 +214,7 @@ def collect(zig, repetitions, balanced=False):
                        "benchmarks/qualify.py", "benchmarks/cuda_collect.py"), "commit the sources first")
     meta = dict(revision=output("git", "rev-parse", "HEAD"), os=platform.platform(), zig=output(zig, "version"),
                 processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced, replay=True,
-                tune_latency=True, latency_windows=3,
+                tune_latency=True, latency_windows=3, queued_replay=True,
                 gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
@@ -298,11 +301,14 @@ def summarize(data, *, release=False):
     if "latency_windows" in meta:
         require(type(meta["latency_windows"]) is int and meta["latency_windows"] == 3
                 and meta.get("tune_latency") is True, "invalid latency window count")
+    if "queued_replay" in meta:
+        require(meta["queued_replay"] is True and replay and "dense128" in meta, "invalid queued replay metadata")
     calls = 0
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
         for case, row in zip(common.rotate(CASES, rep*5), run["rows"], strict=True):
             require(("replay" in row) == replay, "inconsistent graph replay records")
+            require(("queued_replay" in row) == ("queued_replay" in meta), "inconsistent queued replay records")
             require(("tune_latency" in row) == ("tune_latency" in meta)
                     and row.get("tune_latency", False) is (meta.get("tune_latency", False) and latency_case(case)),
                     "inconsistent latency tuning records")

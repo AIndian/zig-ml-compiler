@@ -7,7 +7,7 @@ const ref = @import("bench_reference.zig");
 const clock = std.Io.Clock.awake;
 const alloc = std.heap.page_allocator;
 const Mode = enum { host, resident, queued, direct };
-const Comparison = enum { replay, dense128, residual128, latency };
+const Comparison = enum { replay, dense128, residual128, latency, queue };
 const pairs = 20;
 const warmups = 20;
 const calls = 1000;
@@ -37,7 +37,7 @@ fn measure(comptime s: qualification.Case, comptime modes: []const Mode, compari
         .tune = s.kind == .large,
     }, &d);
     defer gpu.deinit();
-    var alternate = if (comparison != .replay) try cuda.prepare(api, Model.plan, params, .{
+    var alternate = if (compare_kernels or latency) try cuda.prepare(api, Model.plan, params, .{
         .tune = s.kind == .large,
         .tune_latency = latency,
     }, &d) else null;
@@ -49,6 +49,8 @@ fn measure(comptime s: qualification.Case, comptime modes: []const Mode, compari
         return error.ExpectedResidual128Comparison;
     if (latency and (!gpu.products[0].fused or !second.products[0].fused))
         return error.RequiresFusedControl;
+    if (comparison == .queue and (!gpu.usesDense128() or gpu.usesResidual128() != (s.kind == .residual)))
+        return error.ExpectedPackedKernel;
     var baseline = try gpu.request(&d);
     defer baseline.deinit();
     var candidate = try second.request(&d);
@@ -59,6 +61,13 @@ fn measure(comptime s: qualification.Case, comptime modes: []const Mode, compari
         if (mode != .direct) {
             if (comparison != .replay) try baseline.enableReplay();
             try candidate.enableReplay();
+            if (comparison == .queue) {
+                // Only the candidate can combine submissions. Both requests
+                // use the same packed model and receive 50 enqueue calls.
+                try candidate.enableQueuedReplay();
+                if (baseline.queued_exec != null or candidate.queued_exec == null)
+                    return error.ExpectedQueuedReplay;
+            }
         }
         try measureBlocks(s, mode, comparison, &baseline, &candidate, input, output, expected, io, out);
     }
@@ -123,6 +132,7 @@ fn measureBlocks(
                 .workspace_bytes = model.workspace_bytes,
                 .tuning = if (product.tuning.count != 0) product.tuning else null,
                 .replay = req.replay_enabled,
+                .queued_replay = req.queued_exec != null,
                 .warmups = warmups,
                 .calls_per_sample = group,
                 .wall_ns = &wall,
@@ -145,6 +155,8 @@ pub fn main(init: std.process.Init) !void {
         .residual128
     else if (args.len == 2 and std.mem.eql(u8, args[1], "--latency"))
         .latency
+    else if (args.len == 2 and std.mem.eql(u8, args[1], "--queue"))
+        .queue
     else
         return error.InvalidMode;
     var api = try cuda.Api.open();
@@ -157,6 +169,13 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     const residual: qualification.Case = .{ .kind = .residual, .m = 16, .k = 128, .n = 128 };
+    if (comparison == .queue) {
+        inline for (.{ 1, 4, 16, 64 }) |batch| {
+            try measure(.{ .kind = .sweep, .m = batch, .k = 128, .n = 128 }, &.{.queued}, comparison, &api, init.io, &out.interface);
+        }
+        try measure(residual, &.{.queued}, comparison, &api, init.io, &out.interface);
+        return;
+    }
     if (comparison == .residual128) {
         inline for (.{ Mode.host, Mode.resident, Mode.queued }) |mode| {
             try measure(residual, &.{mode}, comparison, &api, init.io, &out.interface);

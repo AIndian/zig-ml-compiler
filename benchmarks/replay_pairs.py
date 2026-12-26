@@ -29,8 +29,8 @@ def validate_latency(row, kind, candidate):
     return row["algorithm_id"], row["workspace_bytes"], report
 
 
-def summarize(rows, *, dense128=False, residual128=False, latency=False, additional=()):
-    require(sum((dense128, residual128, latency)) <= 1, "specify one comparison")
+def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=False, additional=()):
+    require(sum((dense128, residual128, latency, queue)) <= 1, "specify one comparison")
     cases = [("sweep", 1, 128, "queued"), ("sweep", 16, 128, "queued"),
              ("sweep", 64, 128, "host"), ("sweep", 64, 2048, "resident"),
              ("residual", 16, 128, "host"), ("residual", 16, 128, "resident")]
@@ -41,6 +41,9 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, additio
     elif latency:
         cases = [("large", 1024, 1024, "direct"), ("large", 1024, 1024, "resident"),
                  ("sweep", 256, 2048, "resident")]
+    elif queue:
+        cases = [("sweep", m, 128, "queued") for m in (1, 4, 16, 64)]
+        cases.append(("residual", 16, 128, "queued"))
     reports = [rows, *additional]
     require(all(len(report) == len(cases) * 40 for report in reports), "expected 20 complete pairs per case")
     fingerprints = set()
@@ -48,7 +51,10 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, additio
         fingerprint = tuple(tuple(row["wall_ns"]) for row in report)
         require(fingerprint not in fingerprints, "reused wall samples")
         fingerprints.add(fingerprint)
-    if latency:
+    if queue:
+        print("Microseconds per call, single replay then queued replay with the same packed kernel. "
+              "Wins count lower queued replay wall times per pair.")
+    elif latency:
         print("Microseconds per call, baseline (grouped tuning on square, first heuristic on sweep) "
               "then single-call tuning. Wins count lower single-call tuned wall times per pair.")
     elif dense128 or residual128:
@@ -69,10 +75,21 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, additio
             require(row["case"] == dict(kind=kind, m=m, k=width, n=width) and row["mode"] == mode
                     and row["gpu"] == rows[0]["gpu"] and row["checked"] == m * width,
                     "wrong case, device or output count")
-            replay = mode != "direct" and (latency or dense128 or residual128 or candidate)
+            replay = mode != "direct" and (latency or dense128 or residual128 or queue or candidate)
             require(row["pair"] == pair and row["position"] == position and row["replay"] is replay,
                     "wrong pair order")
-            if latency:
+            # Older pairs predate combined submissions. New queue comparisons
+            # must record the actual graph state even on the baseline side.
+            require(row.get("queued_replay", None if queue else False) is (queue and candidate),
+                    "wrong queued replay path")
+            if queue:
+                require(row.get("comparison") == "queue" and row.get("dense128") is True
+                        and row.get("residual128") is (kind == "residual") and row.get("fused") is True
+                        and row.get("tune") is False and row.get("tune_latency") is False
+                        and "tuning" in row and row["tuning"] is None and row.get("algorithm_id") == -1
+                        and type(row.get("workspace_bytes")) is int and row["workspace_bytes"] == 0,
+                        "queued replay requires the same packed kernel")
+            elif latency:
                 selection = validate_latency(row, kind, candidate)
                 # Both square modes use the same prepared model in a process.
                 key = j // 40, kind, candidate
@@ -116,6 +133,8 @@ if __name__ == "__main__":
     mode.add_argument("--dense128", action="store_true", help="Compare replayed cuBLASLt and packed kernels")
     mode.add_argument("--residual128", action="store_true", help="Compare replayed cuBLASLt plus add and fused residual")
     mode.add_argument("--latency", action="store_true", help="Compare prior cuBLASLt selection and single-call tuning")
+    mode.add_argument("--queue", action="store_true", help="Compare single and queued replay of packed kernels")
     args = parser.parse_args()
     first, *others = [[json.loads(line) for line in path.read_bytes().splitlines()] for path in args.reports]
-    summarize(first, dense128=args.dense128, residual128=args.residual128, latency=args.latency, additional=others)
+    summarize(first, dense128=args.dense128, residual128=args.residual128, latency=args.latency,
+              queue=args.queue, additional=others)

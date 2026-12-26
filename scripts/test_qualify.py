@@ -110,6 +110,12 @@ class Matrix(unittest.TestCase):
         row.update(replay=True, replay_prepare_ns=42)
         row["decision"]["replay"] = True
         qualify.validate_case(row, qualify.CASES[3], 0)
+        row["decision"]["dense128"] = True
+        row.update(dense128=True, queued_replay=True)
+        qualify.validate_case(row, qualify.CASES[3], 0)
+        for invalid in (False, 1, None):
+            with self.assertRaisesRegex(ValueError, "queued replay"):
+                qualify.validate_case(row | dict(queued_replay=invalid), qualify.CASES[3], 0)
         for invalid in (dict(replay=False), dict(replay_prepare_ns=0), dict(replay_prepare_ns=True),
                         dict(decision=row["decision"] | dict(replay=False))):
             with self.assertRaisesRegex(ValueError, "graph"):
@@ -219,6 +225,12 @@ class Matrix(unittest.TestCase):
         del data["metadata"]["replay"]
         data["runs"][0]["rows"][0].update(replay=True, replay_prepare_ns=100)
         with self.assertRaisesRegex(ValueError, "inconsistent graph replay"):
+            qualify.summarize(data)
+
+    def test_queued_replay_cannot_appear_on_just_one_worker(self):
+        data, _ = self.matrix()
+        data["runs"][0]["rows"][0]["queued_replay"] = False
+        with self.assertRaisesRegex(ValueError, "inconsistent queued replay"):
             qualify.summarize(data)
 
     def test_release_latency_boundary_scales_with_process_count(self):

@@ -133,6 +133,182 @@ test "residual128 borrows the caller's input and output even with replay enabled
     try std.testing.expectEqualSlices(f32, &x, &y);
 }
 
+test "queued replay captures eight kernels and preserves order across all enqueue forms" {
+    // Record calls at the CUDA boundary. Repeated resident inferences write
+    // identical outputs, so an output-only check could miss omitted work.
+    const Trace = struct {
+        const Handle = ?*anyopaque;
+        var kernel: @FieldType(cuda.Api, "cuLaunchKernel") = undefined;
+        var graph: *const fn (Handle, Handle) callconv(.c) c_int = undefined;
+        var event: @FieldType(cuda.Api, "cudaEventRecord") = undefined;
+        var copy: @FieldType(cuda.Api, "cudaMemcpyAsync") = undefined;
+        var batch: Handle = null;
+        var calls: [128]u8 = undefined;
+        var len: usize = 0;
+
+        fn note(c: u8) void {
+            calls[len] = c;
+            len += 1;
+        }
+        fn check(want: []const u8) !void {
+            try std.testing.expectEqualStrings(want, calls[0..len]);
+            len = 0;
+        }
+        fn launchKernel(f: Handle, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint, shared: c_uint, stream: Handle, args: ?[*]const Handle, extra: ?[*]const Handle) callconv(.c) c_int {
+            note('K');
+            return kernel(f, gx, gy, gz, bx, by, bz, shared, stream, args, extra);
+        }
+        fn launchGraph(exec: Handle, stream: Handle) callconv(.c) c_int {
+            note(if (exec == batch) '8' else '1');
+            return graph(exec, stream);
+        }
+        fn recordEvent(e: Handle, stream: Handle) callconv(.c) c_int {
+            note('E');
+            return event(e, stream);
+        }
+        fn transfer(dst: Handle, src: ?*const anyopaque, bytes: usize, kind: c_int, stream: Handle) callconv(.c) c_int {
+            note(if (kind == 1) 'U' else 'D');
+            return copy(dst, src, bytes, kind, stream);
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    var d: cuda.Diagnostic = .{};
+    var other_d: cuda.Diagnostic = .{};
+    const plan = try (Case{ .m = 1, .variant = .residual }).plan();
+    const params: [128 * 128 + 128]f32 = @splat(1);
+    var gpu = try cuda.prepare(&api, plan, &params, .{}, &d);
+    defer gpu.deinit();
+    var req = try gpu.request(&d);
+    defer req.deinit();
+    var other = try gpu.request(&other_d);
+    defer other.deinit();
+    const x: [128]f32 = @splat(1);
+    const changed: [128]f32 = @splat(-2);
+    var y: [128]f32 = undefined;
+    try other.upload(&x);
+    try req.upload(&x);
+    try req.capture();
+    try std.testing.expectError(error.GraphNotCaptured, req.enableQueuedReplay());
+    try req.enableReplay();
+    Trace.kernel = api.cuLaunchKernel;
+    Trace.graph = api.graphs.?.cudaGraphLaunch;
+    Trace.event = api.cudaEventRecord;
+    Trace.copy = api.cudaMemcpyAsync;
+    api.cuLaunchKernel = Trace.launchKernel;
+    api.graphs.?.cudaGraphLaunch = Trace.launchGraph;
+    api.cudaEventRecord = Trace.recordEvent;
+    api.cudaMemcpyAsync = Trace.transfer;
+
+    try req.begin();
+    for (0..3) |_| try req.enqueue();
+    try req.finish();
+    try Trace.check("E111E");
+    _ = try req.elapsedNs();
+    try req.enableQueuedReplay();
+    Trace.batch = req.queued_exec.?;
+    try req.enableQueuedReplay();
+    try Trace.check("KKKKKKKK");
+    try std.testing.expectError(error.NotCompleted, req.elapsedNs());
+    try std.testing.expectError(error.OutputNotReady, req.download(&y));
+    try req.begin();
+    try std.testing.expectError(error.RequestBusy, req.enableQueuedReplay());
+    try req.enqueue();
+    try Trace.check("E1");
+    for (0..7) |_| try req.enqueue();
+    try Trace.check("");
+    for (0..42) |_| try req.enqueue();
+    try Trace.check("888888");
+    try req.finish();
+    try Trace.check("1E");
+    try req.download(&y);
+    for (y) |v| try expect(v == 130);
+    try Trace.check("D");
+
+    try req.begin();
+    try req.enqueue();
+    try Trace.check("E1");
+    for (0..2) |_| try req.enqueue();
+    try req.enqueueHost(&changed, &y);
+    try Trace.check("11U1D");
+    for (0..2) |_| try req.enqueue();
+    try req.enqueueReplay();
+    try Trace.check("111");
+    for (0..3) |_| try req.enqueue();
+    try req.enqueueDevice(.{ .ptr = other.input.?, .len = x.len }, .{ .ptr = other.output.?, .len = y.len });
+    try Trace.check("111K");
+    for (0..8) |_| try req.enqueue();
+    try req.finish();
+    try Trace.check("8E");
+    try std.testing.expectEqualSlices(f32, &changed, &y);
+    @memset(&y, 0);
+    try req.download(&y);
+    try std.testing.expectEqualSlices(f32, &changed, &y);
+}
+
+test "queued replay requires a packed model and real inputs, allows capture retry and drains launch failures" {
+    const Fault = struct {
+        const Handle = ?*anyopaque;
+        fn noMemory(_: *Handle, _: Handle, _: c_ulonglong) callconv(.c) c_int {
+            return 2;
+        }
+        fn reject(_: Handle, _: Handle) callconv(.c) c_int {
+            return 1;
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    const graphs = api.graphs.?;
+    var d: cuda.Diagnostic = .{};
+    const plan = try (Case{ .m = 1 }).plan();
+    const params: [128 * 128 + 128]f32 = @splat(1);
+    const x: [128]f32 = @splat(1);
+    {
+        var plain = try cuda.prepare(&api, plan, &params, .{ .dense128 = false }, &d);
+        defer plain.deinit();
+        var req = try plain.request(&d);
+        defer req.deinit();
+        try req.enableReplay();
+        try std.testing.expectError(error.UnsupportedQueuedReplay, req.enableQueuedReplay());
+        try expect(req.queued_exec == null);
+    }
+    var gpu = try cuda.prepare(&api, plan, &params, .{}, &d);
+    defer gpu.deinit();
+    {
+        var req = try gpu.request(&d);
+        defer req.deinit();
+        try req.enableReplay();
+        api.graphs.?.cudaGraphInstantiate = Fault.noMemory;
+        try std.testing.expectError(error.DeviceOutOfMemory, req.enableQueuedReplay());
+        try expect(req.graph_exec != null and req.queued_exec == null);
+        api.graphs.?.cudaGraphInstantiate = graphs.cudaGraphInstantiate;
+        try req.enableQueuedReplay();
+        try req.begin();
+        try std.testing.expectError(error.InputNotReady, req.enqueue());
+        try std.testing.expectError(error.RequestFailed, req.enableQueuedReplay());
+    }
+    for ([_]bool{ false, true }) |full| {
+        var req = try gpu.request(&d);
+        defer req.deinit();
+        try req.enableReplay();
+        try req.enableQueuedReplay();
+        try req.upload(&x);
+        try req.begin();
+        try req.enqueue();
+        for (0..7) |_| try req.enqueue();
+        api.graphs.?.cudaGraphLaunch = Fault.reject;
+        defer api.graphs.?.cudaGraphLaunch = graphs.cudaGraphLaunch;
+        if (full) {
+            try std.testing.expectError(error.CudaRuntimeFailure, req.enqueue());
+        } else {
+            try std.testing.expectError(error.CudaRuntimeFailure, req.finish());
+        }
+        try expect(req.queued_calls == 0 and req.state == .failed);
+        try std.testing.expectError(error.RequestFailed, req.begin());
+        try std.testing.expectError(error.NotCompleted, req.elapsedNs());
+    }
+}
+
 test "dense128 excludes unsupported shapes, graph forms, precision, tuning and opt-out" {
     var api = try cuda.Api.open();
     defer api.close();
