@@ -93,6 +93,60 @@ class LatencyPairs(unittest.TestCase):
             replay_pairs.summarize(rows, latency=True)
 
 
+def split_k_rows(offered=True, selected=True, ns=1000):
+    rows = latency_rows()[-40:]
+    for row in rows:
+        candidate = row["tune_latency"]
+        index = 1 if candidate and offered else None
+        use_split = index is not None and selected
+        tails = [1200, 1100 if use_split else 1300]
+        workspace = [0, 8 << 20 if index is not None else 0]
+        report = dict(count=2, ids=[20, 20], selected=int(use_split), workspace_bytes=workspace,
+                      median_ns=[1000, 1050], single_p95_ns=tails, window_p95_ns=[[t]*3 for t in tails],
+                      split_k_index=index)
+        row.update(comparison="split_k", queued_replay=False, split_k_enabled=candidate, tune_latency=True,
+                   tuning=report, algorithm_id=20, workspace_bytes=workspace[report["selected"]])
+        if candidate:
+            row["wall_ns"] = [ns] * 1000
+    return rows
+
+
+class SplitKPairs(unittest.TestCase):
+    def test_selection_count_and_only_actual_split_k_wins(self):
+        # Only the two fallback runs improve. Both still contribute timings.
+        rows = split_k_rows(ns=3000)
+        more = [split_k_rows(offered=False), split_k_rows(selected=False, ns=1500)]
+        with redirect_stdout(StringIO()) as text:
+            replay_pairs.summarize(rows, split_k=True, additional=more)
+        self.assertIn("offered in 2/3 processes, selected in 1/3", text.getvalue())
+        self.assertIn("256x2048 | resident | median | 2.000 1.500 | 2.000 1.000 | 0/20", text.getvalue())
+        with redirect_stdout(StringIO()) as text:
+            replay_pairs.summarize(more[0], split_k=True)
+        self.assertIn("selected in 0/1", text.getvalue())
+        self.assertIn("| n/a |", text.getvalue())
+
+    def test_reject_inconsistent_controls_or_missing_split_k_evidence(self):
+        rows = split_k_rows()
+        for index, field, value in ((0, "replay", False), (1, "queued_replay", True), (0, "tune_latency", False),
+                                    (0, "split_k_enabled", True), (2, "split_k_enabled", False),
+                                    (1, "algorithm_id", 17), (1, "comparison", "latency")):
+            altered = rows.copy()
+            altered[index] = rows[index] | {field: value}
+            with self.subTest(index=index, field=field), redirect_stdout(StringIO()), self.assertRaises(ValueError):
+                replay_pairs.summarize(altered, split_k=True)
+        for index, value in ((0, 1), (1, True), (1, 2), (1, 0)):
+            altered = rows.copy()
+            altered[index] = rows[index] | {"tuning": rows[index]["tuning"] | {"split_k_index": value}}
+            with self.subTest(index=index, value=value), redirect_stdout(StringIO()), self.assertRaises(ValueError):
+                replay_pairs.summarize(altered, split_k=True)
+        rows[2]["tuning"]["median_ns"][0] += 1
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "algorithm changed"):
+            replay_pairs.summarize(rows, split_k=True)
+        del rows[1]["tuning"]["split_k_index"]
+        with redirect_stdout(StringIO()), self.assertRaises(ValueError):
+            replay_pairs.summarize(rows, split_k=True)
+
+
 def queue_rows():
     rows = []
     for kind, m in (("sweep", 1), ("sweep", 4), ("sweep", 16), ("sweep", 64), ("residual", 16)):

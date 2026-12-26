@@ -7,7 +7,7 @@ const ref = @import("bench_reference.zig");
 const clock = std.Io.Clock.awake;
 const alloc = std.heap.page_allocator;
 const Mode = enum { host, resident, queued, direct };
-const Comparison = enum { replay, dense128, residual128, latency, queue };
+const Comparison = enum { replay, dense128, residual128, latency, queue, split_k };
 const pairs = 20;
 const warmups = 20;
 const calls = 1000;
@@ -26,20 +26,24 @@ fn measure(comptime s: qualification.Case, comptime modes: []const Mode, compari
 
     var d: cuda.Diagnostic = .{};
     errdefer std.debug.print("{any} {any}\n", .{ s, d });
-    // Match qualification. The old square model tunes grouped throughput
-    // and the old sweep model takes the first heuristic. Both candidates
-    // add the single-call pass, reusing one selection across modes.
-    const latency = comparison == .latency;
+    // The latency diagnostic keeps its original grouped or heuristic
+    // baseline. The split-K comparison tunes latency on both requests and
+    // allows only the candidate to consider the extra algorithm.
+    const split_k = comparison == .split_k;
+    const latency = comparison == .latency or split_k;
     const compare_kernels = comparison == .dense128 or comparison == .residual128;
     var gpu = try cuda.prepare(api, Model.plan, params, .{
         .dense128 = comparison != .dense128,
         .residual128 = comparison != .residual128,
         .tune = s.kind == .large,
+        .tune_latency = split_k,
+        .split_k = false,
     }, &d);
     defer gpu.deinit();
     var alternate = if (compare_kernels or latency) try cuda.prepare(api, Model.plan, params, .{
         .tune = s.kind == .large,
         .tune_latency = latency,
+        .split_k = split_k,
     }, &d) else null;
     defer if (alternate) |*model| model.deinit();
     const second = if (alternate) |*model| model else &gpu;
@@ -126,7 +130,8 @@ fn measureBlocks(
                 .dense128 = req.model.usesDense128(),
                 .residual128 = req.model.usesResidual128(),
                 .tune = s.kind == .large,
-                .tune_latency = comparison == .latency and is_candidate,
+                .tune_latency = comparison == .split_k or (comparison == .latency and is_candidate),
+                .split_k_enabled = comparison == .split_k and is_candidate,
                 .fused = product.fused,
                 .algorithm_id = product.algorithm_id,
                 .workspace_bytes = model.workspace_bytes,
@@ -157,14 +162,17 @@ pub fn main(init: std.process.Init) !void {
         .latency
     else if (args.len == 2 and std.mem.eql(u8, args[1], "--queue"))
         .queue
+    else if (args.len == 2 and std.mem.eql(u8, args[1], "--split-k"))
+        .split_k
     else
         return error.InvalidMode;
     var api = try cuda.Api.open();
     defer api.close();
     var buf: [8192]u8 = undefined;
     var out = std.Io.File.Writer.init(.stdout(), init.io, &buf);
-    if (comparison == .latency) {
-        try measure(.{ .kind = .large, .m = 1024, .k = 1024, .n = 1024 }, &.{ .direct, .resident }, comparison, &api, init.io, &out.interface);
+    if (comparison == .latency or comparison == .split_k) {
+        if (comparison == .latency)
+            try measure(.{ .kind = .large, .m = 1024, .k = 1024, .n = 1024 }, &.{ .direct, .resident }, comparison, &api, init.io, &out.interface);
         try measure(.{ .kind = .sweep, .m = 256, .k = 2048, .n = 2048 }, &.{.resident}, comparison, &api, init.io, &out.interface);
         return;
     }

@@ -487,6 +487,89 @@ test "latency tuning compares single calls only within the throughput bound" {
     try same(f32, &answer, &y);
 }
 
+test "latency tuning probes split K within budget and replays correct FP32 results on every fallback" {
+    const width = 2048;
+    const Layer = ml.compile(.{ .rows = 256, .cols = width }, &.{
+        .{ .matmul = .{ .rows = width, .cols = width } }, .{ .bias = width }, .relu,
+    });
+    const bytes = 4 * Layer.output_len * @sizeOf(f32);
+    const alloc = std.testing.allocator;
+    const input = try alloc.alloc(f32, Layer.input_len);
+    defer alloc.free(input);
+    const weights = try alloc.alloc(f32, Layer.param_len);
+    defer alloc.free(weights);
+    const output = try alloc.alloc(f32, Layer.output_len);
+    defer alloc.free(output);
+
+    // The periods cover all four 512-wide partitions with different signs.
+    // Every partial sum is an exactly representable multiple of 1/512.
+    for (input, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i % 29)) - 14) / 16;
+    for (weights, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i % 23)) - 11) / 32;
+    var reference: [29][23]f32 = undefined;
+    for (&reference, 0..) |*row, r| {
+        var dots: [23]f64 = @splat(0);
+        for (0..width) |k| {
+            const a: f64 = input[r * width + k];
+            for (&dots, 0..) |*v, c| v.* += a * weights[k * width + c];
+        }
+        for (row, 0..) |*v, c| v.* = @floatCast(@max(0, dots[c] + weights[width * width + c]));
+    }
+
+    const Gpu = cuda.Prepared(@TypeOf(Layer.plan));
+    const Gemm = @typeInfo(@FieldType(Gpu, "products")).array.child;
+    const Probe = struct {
+        threadlocal var original: *const cuda.Api = undefined;
+        threadlocal var attempted: bool = false;
+        threadlocal var reject: bool = false;
+
+        fn configure(algo: *@FieldType(Gemm, "algorithm"), attr: c_int, value: ?*const anyopaque, size: usize) callconv(.c) c_int {
+            attempted = true;
+            if (reject) return 7; // CUBLAS_STATUS_INVALID_VALUE
+            return original.split_k.?.cublasLtMatmulAlgoConfigSetAttribute(algo, attr, value, size);
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    Probe.original = &api;
+    const Trial = enum { normal, disabled, tight_budget, missing_api, rejected };
+    for ([_]Trial{ .normal, .disabled, .tight_budget, .missing_api, .rejected }) |trial| {
+        var local = api;
+        var options: cuda.Options = .{ .tune_latency = true };
+        Probe.attempted = false;
+        Probe.reject = trial == .rejected;
+        if (local.split_k) |*ext| ext.cublasLtMatmulAlgoConfigSetAttribute = Probe.configure;
+        switch (trial) {
+            .normal, .rejected => {},
+            .disabled => options.split_k = false,
+            .tight_budget => options.workspace_limit = bytes - 1,
+            .missing_api => local.split_k = null,
+        }
+        var d: cuda.Diagnostic = .{};
+        var model = try cuda.prepare(&local, Layer.plan, weights, options, &d);
+        defer model.deinit();
+        try expect(Probe.attempted == (api.split_k != null and (trial == .normal or trial == .rejected)));
+        const report = model.products[0].tuning;
+        try expect(report.count > 0 and report.count <= 4 and report.selected < report.count);
+        if (report.split_k_index) |i| {
+            try expect(trial == .normal and Probe.attempted);
+            try expect(i > 0 and i == report.count - 1);
+            try expect(report.workspace_bytes[i] == bytes and report.median_ns[i] > 0);
+        }
+        for (report.workspace_bytes[0..report.count]) |size| try expect(size <= options.workspace_limit);
+        try expect(model.workspace_bytes == report.workspace_bytes[report.selected]);
+
+        var req = try model.request(&d);
+        defer req.deinit();
+        try req.enableReplay();
+        try req.upload(input);
+        try req.begin();
+        try req.enqueue();
+        try req.finish();
+        try req.download(output);
+        for (output, 0..) |v, i| try expect(v == reference[(i / width) % 29][(i % width) % 23]);
+    }
+}
+
 test "FP16 rounds both operands but preserves FP32 outputs, biases and graph replay" {
     var api = try cuda.Api.open();
     defer api.close();

@@ -10,17 +10,22 @@ else:
     from qualify import require, stats, validate_tuning
 
 
-def validate_latency(row, kind, candidate):
-    require(row.get("comparison") == "latency" and row.get("dense128") is False
+def validate_latency(row, kind, candidate, split_k=False):
+    single = split_k or candidate
+    require(row.get("comparison") == ("split_k" if split_k else "latency") and row.get("dense128") is False
             and row.get("residual128") is False and row.get("fused") is True
-            and row.get("tune") is (kind == "large") and row.get("tune_latency") is candidate,
-            "expected alternating baseline and single-call tuning with the same fused epilogue")
+            and row.get("tune") is (kind == "large") and row.get("tune_latency") is single,
+            "wrong tuning policy or fused epilogue")
     require(type(row.get("algorithm_id")) is int and row["algorithm_id"] >= 0
             and type(row.get("workspace_bytes")) is int and 0 <= row["workspace_bytes"] <= 8 << 20
             and "tuning" in row, "missing algorithm evidence")
     report = row["tuning"]
-    if kind == "large" or candidate:
-        validate_tuning(row, candidate)
+    if kind == "large" or single:
+        validate_tuning(row, single)
+        index = report.get("split_k_index")
+        require((not split_k or "split_k_index" in report)
+                and (index is None or split_k and candidate and type(index) is int
+                     and 0 < index == report["count"] - 1), "invalid split-K candidate")
         ids = report.get("ids", [])
         require(len(ids) >= report["count"] and ids[report["selected"]] == row["algorithm_id"],
                 "wrong algorithm ID")
@@ -29,8 +34,8 @@ def validate_latency(row, kind, candidate):
     return row["algorithm_id"], row["workspace_bytes"], report
 
 
-def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=False, additional=()):
-    require(sum((dense128, residual128, latency, queue)) <= 1, "specify one comparison")
+def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=False, split_k=False, additional=()):
+    require(sum((dense128, residual128, latency, queue, split_k)) <= 1, "specify one comparison")
     cases = [("sweep", 1, 128, "queued"), ("sweep", 16, 128, "queued"),
              ("sweep", 64, 128, "host"), ("sweep", 64, 2048, "resident"),
              ("residual", 16, 128, "host"), ("residual", 16, 128, "resident")]
@@ -41,6 +46,8 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
     elif latency:
         cases = [("large", 1024, 1024, "direct"), ("large", 1024, 1024, "resident"),
                  ("sweep", 256, 2048, "resident")]
+    elif split_k:
+        cases = [("sweep", 256, 2048, "resident")]
     elif queue:
         cases = [("sweep", m, 128, "queued") for m in (1, 4, 16, 64)]
         cases.append(("residual", 16, 128, "queued"))
@@ -51,7 +58,10 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
         fingerprint = tuple(tuple(row["wall_ns"]) for row in report)
         require(fingerprint not in fingerprints, "reused wall samples")
         fingerprints.add(fingerprint)
-    if queue:
+    if split_k:
+        print("Microseconds per call, latency tuning first without and then with the split-K option. "
+              "Pooled timings and paired changes include fallback. Wins count only pairs that used split-K.")
+    elif queue:
         print("Microseconds per call, single replay then queued replay with the same packed kernel. "
               "Wins count lower queued replay wall times per pair.")
     elif latency:
@@ -75,13 +85,15 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
             require(row["case"] == dict(kind=kind, m=m, k=width, n=width) and row["mode"] == mode
                     and row["gpu"] == rows[0]["gpu"] and row["checked"] == m * width,
                     "wrong case, device or output count")
-            replay = mode != "direct" and (latency or dense128 or residual128 or queue or candidate)
+            replay = mode != "direct" and (latency or split_k or dense128 or residual128 or queue or candidate)
             require(row["pair"] == pair and row["position"] == position and row["replay"] is replay,
                     "wrong pair order")
             # Older pairs predate combined submissions. New queue comparisons
             # must record the actual graph state even on the baseline side.
-            require(row.get("queued_replay", None if queue else False) is (queue and candidate),
+            require(row.get("queued_replay", None if queue or split_k else False) is (queue and candidate),
                     "wrong queued replay path")
+            require(row.get("split_k_enabled", None if split_k else False) is (split_k and candidate),
+                    "wrong split-K policy")
             if queue:
                 require(row.get("comparison") == "queue" and row.get("dense128") is True
                         and row.get("residual128") is (kind == "residual") and row.get("fused") is True
@@ -89,8 +101,8 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
                         and "tuning" in row and row["tuning"] is None and row.get("algorithm_id") == -1
                         and type(row.get("workspace_bytes")) is int and row["workspace_bytes"] == 0,
                         "queued replay requires the same packed kernel")
-            elif latency:
-                selection = validate_latency(row, kind, candidate)
+            elif latency or split_k:
+                selection = validate_latency(row, kind, candidate, split_k)
                 # Both square modes use the same prepared model in a process.
                 key = j // 40, kind, candidate
                 require(selections.setdefault(key, selection) == selection, "algorithm changed after preparation")
@@ -115,15 +127,22 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
                 require(len(values) * group == 1000 and all(type(v) is int and v > 0 for v in values),
                         "invalid samples")
             blocks[candidate].append(row)
+        if split_k:
+            # One immutable choice per process, repeated for all 20 pairs.
+            tuned = [selections[j, kind, True][2] for j in range(len(reports))]
+            offered = sum(t["split_k_index"] is not None for t in tuned)
+            selected = [t["split_k_index"] == t["selected"] for t in tuned]
+            print(f"Split-K offered in {offered}/{len(tuned)} processes, selected in {sum(selected)}/{len(tuned)}.")
         for metric in ("median", "p95"):
             def display(clock):
                 return " ".join(f"{stats([v for r in path for v in r[clock]])[metric]/group/1000:.3f}"
                                 for path in blocks)
             changes = [stats(new["wall_ns"])[metric] / stats(old["wall_ns"])[metric] - 1
                        for old, new in zip(*blocks, strict=True)]
-            wins = sum(change < 0 for change in changes)
+            eligible = [v for j, v in enumerate(changes) if selected[j // 20]] if split_k else changes
+            wins = f"{sum(v < 0 for v in eligible)}/{len(eligible)}" if eligible else "n/a"
             print(kind, f"{m}x{width}", "|", mode, "|", metric, "|", display("wall_ns"),
-                  "|", display("event_ns"), "|", f"{wins}/{len(changes)}", "|", f"{median(changes):+.1%}")
+                  "|", display("event_ns"), "|", wins, "|", f"{median(changes):+.1%}")
 
 
 if __name__ == "__main__":
@@ -134,7 +153,8 @@ if __name__ == "__main__":
     mode.add_argument("--residual128", action="store_true", help="Compare replayed cuBLASLt plus add and fused residual")
     mode.add_argument("--latency", action="store_true", help="Compare prior cuBLASLt selection and single-call tuning")
     mode.add_argument("--queue", action="store_true", help="Compare single and queued replay of packed kernels")
+    mode.add_argument("--split-k", action="store_true", help="Compare latency tuning without and with split-K")
     args = parser.parse_args()
     first, *others = [[json.loads(line) for line in path.read_bytes().splitlines()] for path in args.reports]
     summarize(first, dense128=args.dense128, residual128=args.residual128, latency=args.latency,
-              queue=args.queue, additional=others)
+              queue=args.queue, split_k=args.split_k, additional=others)

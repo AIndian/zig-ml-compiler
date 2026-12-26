@@ -29,6 +29,39 @@ def fixture(index):
 
 
 class Matrix(unittest.TestCase):
+    def test_split_k_candidate_requires_real_workspace_and_latency_evidence(self):
+        row = fixture(16)
+        t = row["tuning"]
+        t.update(split_k_index=1, workspace_bytes=[256, 8 << 20],
+                 single_p95_ns=[0, 7], window_p95_ns=[[0, 0, 0], [7, 9, 6]])
+        row.update(tune_latency=True, split_k_enabled=True, workspace_bytes=8 << 20)
+        qualify.validate_case(row, qualify.CASES[16], 0)
+        for bad in (dict(split_k_index=0), dict(split_k_index=True), dict(split_k_index=2),
+                    dict(window_p95_ns=[[0, 0, 0], [0, 9, 7]])):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                qualify.validate_case(row | dict(tuning=t | bad), qualify.CASES[16], 0)
+        for patch in (dict(split_k_enabled=False), dict(split_k_enabled=1),
+                      dict(workspace_bytes=256, tuning=t | dict(workspace_bytes=[256, 256]))):
+            with self.subTest(patch=patch), self.assertRaisesRegex(ValueError, "split-K"):
+                qualify.validate_case(row | patch, qualify.CASES[16], 0)
+        with self.assertRaisesRegex(ValueError, "split-K"):
+            qualify.validate_tuning(row | dict(case=fixture(17)["case"]), True)
+        # An explicit null records fallback. An absent field loses evidence.
+        t["split_k_index"] = None
+        qualify.validate_case(row, qualify.CASES[16], 0)
+        del t["split_k_index"]
+        with self.assertRaisesRegex(ValueError, "split-K"):
+            qualify.validate_case(row, qualify.CASES[16], 0)
+
+    def test_split_k_requires_consistent_metadata(self):
+        data, _ = self.matrix()
+        data["runs"][0]["rows"][0]["split_k_enabled"] = False
+        with self.assertRaisesRegex(ValueError, "inconsistent split-K"):
+            qualify.summarize(data)
+        data["metadata"]["split_k"] = True
+        with self.assertRaisesRegex(ValueError, "split-K metadata"):
+            qualify.summarize(data)
+
     def test_latency_selection_bounds_throughput_and_breaks_ties(self):
         for idx in (16, 17):
             row = fixture(idx)

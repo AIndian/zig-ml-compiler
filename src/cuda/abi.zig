@@ -32,6 +32,7 @@ pub const CUDA_R_16F = 2;
 pub const CUBLAS_COMPUTE_32F = 68;
 pub const CUBLAS_COMPUTE_32F_PEDANTIC = 69;
 pub const CUBLAS_STATUS_ALLOC_FAILED = 3;
+pub const CUBLAS_STATUS_INVALID_VALUE = 7;
 pub const CUBLAS_STATUS_NOT_SUPPORTED = 15;
 pub const CUBLASLT_MATMUL_DESC_EPILOGUE = 7;
 pub const CUBLASLT_MATMUL_DESC_BIAS_POINTER = 8;
@@ -45,6 +46,13 @@ pub const CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES = 6;
 pub const CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES = 7;
 pub const CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES = 8;
 pub const CUBLASLT_ALGO_CONFIG_ID = 0;
+pub const CUBLASLT_ALGO_CONFIG_TILE_ID = 1;
+pub const CUBLASLT_ALGO_CONFIG_SPLITK_NUM = 2;
+pub const CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME = 3;
+pub const CUBLASLT_ALGO_CONFIG_STAGES_ID = 6;
+pub const CUBLASLT_MATMUL_TILE_128x128 = 20;
+pub const CUBLASLT_MATMUL_STAGES_8x4 = 26;
+pub const CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE = 2;
 
 pub const Handle = ?*anyopaque;
 const Input = ?*const anyopaque;
@@ -58,6 +66,21 @@ pub const Heuristic = extern struct {
 };
 
 const Lib = if (builtin.os.tag == .windows) WindowsLibrary else std.DynLib;
+
+/// Older or restricted installations can still use heuristic-only tuning.
+const SplitKApi = struct {
+    cublasLtMatmulAlgoConfigSetAttribute: *const fn (*Algo, c_int, Input, usize) callconv(.c) c_int,
+    cublasLtMatmulAlgoCheck: *const fn (Handle, Handle, Handle, Handle, Handle, Handle, *const Algo, *Heuristic) callconv(.c) c_int,
+
+    fn load(lt: *Lib) ?SplitKApi {
+        var result: SplitKApi = undefined;
+        const info = @typeInfo(SplitKApi).@"struct";
+        inline for (info.field_names, info.field_types) |name, T| {
+            @field(result, name) = lt.lookup(T, name) orelse return null;
+        }
+        return result;
+    }
+};
 
 /// Optional as a group. A missing graph symbol leaves ordinary dispatch usable.
 const GraphApi = struct {
@@ -83,6 +106,7 @@ pub const Api = struct {
     runtime: Lib,
     lt: Lib,
     graphs: ?GraphApi,
+    split_k: ?SplitKApi,
 
     cudaGetDeviceCount: *const fn (*c_int) callconv(.c) c_int,
     cudaGetDevice: *const fn (*c_int) callconv(.c) c_int,
@@ -141,10 +165,11 @@ pub const Api = struct {
         api.lt = Lib.open(if (windows) "cublasLt64_13.dll" else "libcublasLt.so.13") catch return error.CublasLtUnavailable;
         errdefer api.lt.close();
         api.graphs = GraphApi.load(&api.runtime);
+        api.split_k = SplitKApi.load(&api.lt);
         @setEvalBranchQuota(10000);
         const info = @typeInfo(Api).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
-            if (T == Lib or T == ?GraphApi) continue;
+            if (T == Lib or T == ?GraphApi or T == ?SplitKApi) continue;
             const lib = if (comptime std.mem.startsWith(u8, name, "cuda"))
                 &api.runtime
             else if (comptime std.mem.startsWith(u8, name, "cublasLt"))

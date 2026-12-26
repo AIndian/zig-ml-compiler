@@ -67,6 +67,14 @@ def validate_tuning(row, latency):
             and type(selected) is int and 0 <= selected < count
             and workspace[selected] == row["workspace_bytes"], "invalid cuBLASLt selection")
     best = times.index(min(times))
+    split = t.get("split_k_index")
+    if row.get("split_k_enabled"):
+        require(latency and "split_k_index" in t and "window_p95_ns" in t, "missing split-K evidence")
+    if split is not None:
+        require(latency and row.get("split_k_enabled") is True and type(split) is int
+                and split == count - 1 and split > 0
+                and row.get("case") == dict(kind="sweep", m=256, k=2048, n=2048)
+                and workspace[split] == 8 << 20, "invalid split-K candidate")
     tails = t.get("single_p95_ns", [])[:count]
     if latency:
         finalists = [i for i in range(count) if times[i]*100 <= times[best]*105]
@@ -163,6 +171,8 @@ def validate_case(row, case, rep, balanced=False):
                         require((pilot is None if disabled else type(pilot) is int and pilot > 0)
                                 and (count > 27 or pilot == d[time]), "inconsistent initial timing")
     latency = row.get("tune_latency", False)
+    if "split_k_enabled" in row:
+        require(row["split_k_enabled"] is latency, "invalid split-K policy")
     require(type(latency) is bool and (not latency or latency_case(case)), "invalid latency tuning policy")
     if kind == "large" or latency:
         validate_tuning(row, latency)
@@ -214,7 +224,7 @@ def collect(zig, repetitions, balanced=False):
                        "benchmarks/qualify.py", "benchmarks/cuda_collect.py"), "commit the sources first")
     meta = dict(revision=output("git", "rev-parse", "HEAD"), os=platform.platform(), zig=output(zig, "version"),
                 processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced, replay=True,
-                tune_latency=True, latency_windows=3, queued_replay=True,
+                tune_latency=True, latency_windows=3, queued_replay=True, split_k=True,
                 gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
@@ -303,12 +313,15 @@ def summarize(data, *, release=False):
                 and meta.get("tune_latency") is True, "invalid latency window count")
     if "queued_replay" in meta:
         require(meta["queued_replay"] is True and replay and "dense128" in meta, "invalid queued replay metadata")
+    if "split_k" in meta:
+        require(meta["split_k"] is True and meta.get("latency_windows") == 3, "invalid split-K metadata")
     calls = 0
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
         for case, row in zip(common.rotate(CASES, rep*5), run["rows"], strict=True):
             require(("replay" in row) == replay, "inconsistent graph replay records")
             require(("queued_replay" in row) == ("queued_replay" in meta), "inconsistent queued replay records")
+            require(("split_k_enabled" in row) == ("split_k" in meta), "inconsistent split-K records")
             require(("tune_latency" in row) == ("tune_latency" in meta)
                     and row.get("tune_latency", False) is (meta.get("tune_latency", False) and latency_case(case)),
                     "inconsistent latency tuning records")

@@ -9,6 +9,7 @@ const rounds = 5;
 const group = 8;
 const singles = 40;
 const windows = 3;
+pub const Policy = enum { throughput, latency, split_k };
 
 pub const Report = struct {
     count: usize = 0,
@@ -18,10 +19,54 @@ pub const Report = struct {
     /// Zero for algorithms excluded by the throughput bound or when disabled.
     single_p95_ns: [max_candidates]u64 = @splat(0),
     window_p95_ns: [max_candidates][windows]u64 = @splat(@splat(0)),
+    /// Offered candidate, even if it lost. The selected index is independent.
+    split_k_index: ?usize = null,
     selected: usize = 0,
 };
 
-pub fn choose(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, w: Handle, choices: []const abi.Heuristic, limit: usize, latency: bool) !void {
+fn supported(d: *ctx.Diagnostic, status: c_int) !bool {
+    if (status == abi.CUBLAS_STATUS_INVALID_VALUE or status == abi.CUBLAS_STATUS_NOT_SUPPORTED) return false;
+    try d.lt(status);
+    return true;
+}
+
+// For a long contraction with relatively few output tiles, four independent
+// partial products expose more parallelism. Keep the descriptor's FP32
+// compute type, bias and activation. cuBLASLt reduces before the epilogue.
+fn splitCandidate(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, base: abi.Algo, limit: usize) !?abi.Heuristic {
+    const ext = api.split_k orelse return null;
+    const parts = 4;
+    if (g.half or d.k < 1024 or d.k % parts != 0 or d.m % 128 != 0 or d.n % 128 != 0 or
+        @min(d.m, d.n) > d.k / 2 or d.m * d.n > limit / (parts * @sizeOf(f32))) return null;
+
+    var algo = base;
+    const settings = [_]struct { attr: c_int, value: u32 }{
+        .{ .attr = abi.CUBLASLT_ALGO_CONFIG_TILE_ID, .value = abi.CUBLASLT_MATMUL_TILE_128x128 },
+        .{ .attr = abi.CUBLASLT_ALGO_CONFIG_SPLITK_NUM, .value = parts },
+        .{ .attr = abi.CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, .value = abi.CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE },
+        .{ .attr = abi.CUBLASLT_ALGO_CONFIG_STAGES_ID, .value = abi.CUBLASLT_MATMUL_STAGES_8x4 },
+    };
+    for (settings) |setting| {
+        const rc = ext.cublasLtMatmulAlgoConfigSetAttribute(&algo, setting.attr, &setting.value, @sizeOf(u32));
+        if (!try supported(d, rc)) return null;
+    }
+    var checked: abi.Heuristic = undefined;
+    const rc = ext.cublasLtMatmulAlgoCheck(lt, g.op, g.w, g.x, g.y, g.y, &algo, &checked);
+    if (!try supported(d, rc) or !try supported(d, checked.state) or checked.workspaceSize > limit or
+        checked.workspaceSize < d.m * d.n * parts * @sizeOf(f32)) return null;
+    // Some configurations are implementation-specific. Only report a split
+    // when all attributes survived the configuration and compatibility check.
+    for (settings) |setting| {
+        var value: u32 = 0;
+        const status = api.cublasLtMatmulAlgoConfigGetAttribute(&algo, setting.attr, &value, @sizeOf(u32), null);
+        if (!try supported(d, status) or value != setting.value) return null;
+    }
+    checked.algo = algo;
+    return checked;
+}
+
+pub fn choose(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, w: Handle, choices: []const abi.Heuristic, limit: usize, policy: Policy) !void {
+    const latency = policy != .throughput;
     var selected: [max_candidates]*const abi.Heuristic = undefined;
     var report: Report = .{};
     for (choices) |*candidate| {
@@ -39,6 +84,14 @@ pub fn choose(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, w
         }
     }
     if (report.count == 0) return error.UnsupportedAlgorithm;
+    // Never displace the reference or increase the four-candidate bound.
+    const split = if (policy == .split_k) try splitCandidate(g, api, d, lt, selected[0].algo, limit) else null;
+    if (split) |*candidate| {
+        const i: usize = @min(report.count, max_candidates - 1);
+        selected[i] = candidate;
+        report.count = i + 1;
+        report.split_k_index = i;
+    }
     const candidates = selected[0..report.count];
     var max_bytes: usize = 0;
     for (candidates, 0..) |candidate, i| {

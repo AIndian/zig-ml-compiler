@@ -275,6 +275,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .explicit_device_bytes = device_bytes,
         .workspace_bytes = gpu.workspace_bytes,
         .tune_latency = latency,
+        .split_k_enabled = latency and (cuda.Options{}).split_k,
         .tuning = if (s.kind == .large or latency) gpu.products[0].tuning else null,
         .calibration_ns = calibration_ns,
         .decision = if (s.kind == .sweep) runner.decision else null,

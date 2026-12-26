@@ -2,6 +2,7 @@
 //! X^T (K x M) writes Y^T (N x M), so the bias vector has exactly N rows.
 const abi = @import("abi.zig");
 const ctx = @import("context.zig");
+const tune = @import("tune.zig");
 const Diagnostic = ctx.Diagnostic;
 const Handle = abi.Handle;
 const Api = abi.Api;
@@ -19,7 +20,7 @@ pub const Gemm = struct {
     workspace: usize = 0,
     fused: bool = false,
     half: bool = false,
-    tuning: @import("tune.zig").Report = .{},
+    tuning: tune.Report = .{},
 
     pub fn deinit(self: *Gemm, api: *const Api) void {
         for ([_]Handle{ self.w, self.x, self.y }) |layout| {
@@ -56,11 +57,12 @@ pub const Gemm = struct {
             try d.lt(api.cublasLtMatmulPreferenceSetAttribute(pref, attr, &alignment, @sizeOf(u32)));
         }
         const tune_weights = if (options.tune or options.tune_latency) ctx.offset(weights, step.weights.?) else null;
+        const policy: tune.Policy = if (!options.tune_latency) .throughput else if (options.split_k) .split_k else .latency;
         const bias = if (step.bias) |off| ctx.offset(weights, off) else null;
         // For non-unit scales apply alpha to the finished dot on the device.
         // A library algorithm may otherwise apply it before accumulation.
         if (step.alpha == 1 and options.fuse and (bias != null or step.relu)) {
-            if (g.select(api, lt, pref, d, limit, tune_weights, options.tune_latency, bias, step.relu)) |_| {
+            if (g.select(api, lt, pref, d, limit, tune_weights, policy, bias, step.relu)) |_| {
                 g.fused = true;
                 return g;
             } else |err| {
@@ -72,11 +74,11 @@ pub const Gemm = struct {
                 d.status = 0;
             }
         }
-        try g.select(api, lt, pref, d, limit, tune_weights, options.tune_latency, null, false);
+        try g.select(api, lt, pref, d, limit, tune_weights, policy, null, false);
         return g;
     }
 
-    fn select(g: *Gemm, api: *const Api, lt: Handle, pref: Handle, d: *Diagnostic, limit: usize, tune_weights: Handle, latency: bool, bias: Handle, relu: bool) !void {
+    fn select(g: *Gemm, api: *const Api, lt: Handle, pref: Handle, d: *Diagnostic, limit: usize, tune_weights: Handle, policy: tune.Policy, bias: Handle, relu: bool) !void {
         try d.lt(api.cublasLtMatmulDescCreate(&g.op, if (g.half) abi.CUBLAS_COMPUTE_32F else abi.CUBLAS_COMPUTE_32F_PEDANTIC, abi.CUDA_R_32F));
         if (bias != null or relu) {
             const epilogue: c_int = if (bias != null)
@@ -91,7 +93,7 @@ pub const Gemm = struct {
         try d.lt(api.cublasLtMatmulAlgoGetHeuristic(lt, g.op, g.w, g.x, g.y, g.y, pref, results.len, &results, &count));
         const choices = results[0..@intCast(count)];
         if (tune_weights) |w| {
-            try @import("tune.zig").choose(g, api, d, lt, w, choices, limit, latency);
+            try tune.choose(g, api, d, lt, w, choices, limit, policy);
             return;
         }
         for (choices) |*candidate| {

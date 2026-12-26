@@ -22,6 +22,8 @@ pub const Options = struct {
     /// Also compare single-call p95 for algorithms within 5% of the
     /// fastest grouped median. Implies tune and adds preparation work.
     tune_latency: bool = false,
+    /// Let latency tuning try four FP32 partial products when workspace fits.
+    split_k: bool = true,
     /// Only the product operands change precision. Bias and results stay f32.
     precision: Precision = .fp32,
     /// Maximum additional cuBLASLt bytes per concurrent request.
