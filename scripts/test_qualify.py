@@ -62,6 +62,19 @@ class Matrix(unittest.TestCase):
         with redirect_stdout(StringIO()):
             self.assertTrue(qualify.summarize(data, release=True))
         rows = data["runs"][0]["rows"]
+        data["metadata"]["latency_windows"] = 3
+        with self.assertRaisesRegex(ValueError, "inconsistent latency windows"):
+            qualify.summarize(data)
+        for run in data["runs"]:
+            for row in run["rows"]:
+                if row["tune_latency"]:
+                    row["tuning"]["window_p95_ns"] = [[0, 0, 0], [80, 7, 8]]
+        with redirect_stdout(StringIO()):
+            self.assertTrue(qualify.summarize(data, release=True))
+        for invalid in ([[0, 0, 0], [7, 9, 80]], [[0, 0, 0], [8]], [[0, 5, 0], [7, 8, 80]]):
+            t = rows[16]["tuning"] | dict(window_p95_ns=invalid)
+            with self.assertRaisesRegex(ValueError, "invalid p95 windows"):
+                qualify.validate_tuning(rows[16] | dict(tuning=t), True)
         for idx, key in [(21, "residual128"), (21, "dense128"), (16, "tune_latency"), (0, "residual128")]:
             old = rows[idx].pop(key)
             with self.subTest(idx=idx, key=key), self.assertRaises(ValueError):

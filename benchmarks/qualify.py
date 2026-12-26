@@ -72,6 +72,12 @@ def validate_tuning(row, latency):
         finalists = [i for i in range(count) if times[i]*100 <= times[best]*105]
         require(len(tails) == count and all(type(t) is int and (t > 0 if i in finalists else t == 0)
                                              for i, t in enumerate(tails)), "invalid single-call p95")
+        if "window_p95_ns" in t:
+            windows = t["window_p95_ns"][:count]
+            require(len(windows) == count and all(len(values) == 3
+                    and all(type(v) is int and (v > 0 if i in finalists else v == 0) for v in values)
+                    and median(values) == tails[i] for i, values in enumerate(windows)),
+                    "invalid p95 windows")
         best = min(finalists, key=lambda i: (tails[i], times[i], i))
     else:
         require(not any(tails), "unexpected single-call tuning")
@@ -205,7 +211,8 @@ def collect(zig, repetitions, balanced=False):
                        "benchmarks/qualify.py", "benchmarks/cuda_collect.py"), "commit the sources first")
     meta = dict(revision=output("git", "rev-parse", "HEAD"), os=platform.platform(), zig=output(zig, "version"),
                 processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced, replay=True,
-                tune_latency=True, gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
+                tune_latency=True, latency_windows=3,
+                gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
                               "--format=csv,noheader").splitlines()
@@ -288,6 +295,9 @@ def summarize(data, *, release=False):
         require(type(meta["residual128"]) is bool and "dense128" in meta, "invalid residual128 metadata")
     if "tune_latency" in meta:
         require(meta["tune_latency"] is True, "invalid latency tuning metadata")
+    if "latency_windows" in meta:
+        require(type(meta["latency_windows"]) is int and meta["latency_windows"] == 3
+                and meta.get("tune_latency") is True, "invalid latency window count")
     calls = 0
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
@@ -303,6 +313,9 @@ def summarize(data, *, release=False):
                     ("dense128" not in row or row["dense128"] is (residual or meta["dense128"] and eligible_dense128(case))),
                     "inconsistent dense128 records")
             validate_case(row, case, rep, balanced)
+            if row.get("tune_latency"):
+                require(("window_p95_ns" in row["tuning"]) == ("latency_windows" in meta),
+                        "inconsistent latency windows")
             require(row["gpu"] == gpu and row["zig"] == meta["zig"], "device or toolchain changed")
             grouped[case].append(row)
             calls += 1000 * len(row["results"])

@@ -8,6 +8,7 @@ const max_candidates = 4;
 const rounds = 5;
 const group = 8;
 const singles = 40;
+const windows = 3;
 
 pub const Report = struct {
     count: usize = 0,
@@ -16,24 +17,35 @@ pub const Report = struct {
     median_ns: [max_candidates]u64 = @splat(0),
     /// Zero for algorithms excluded by the throughput bound or when disabled.
     single_p95_ns: [max_candidates]u64 = @splat(0),
+    window_p95_ns: [max_candidates][windows]u64 = @splat(@splat(0)),
     selected: usize = 0,
 };
 
 pub fn choose(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, w: Handle, choices: []const abi.Heuristic, limit: usize, latency: bool) !void {
     var selected: [max_candidates]*const abi.Heuristic = undefined;
-    var max_bytes: usize = 0;
     var report: Report = .{};
     for (choices) |*candidate| {
         if (candidate.state != 0 or candidate.workspaceSize > limit) continue;
-        const i = report.count;
-        selected[i] = candidate;
+        if (report.count < max_candidates) {
+            selected[report.count] = candidate;
+            report.count += 1;
+        } else if (latency and candidate.workspaceSize == 0) {
+            // A workspace-free product can cost less per isolated launch
+            // despite a slower burst. Keep the first three heuristics.
+            for (selected) |prior| {
+                if (prior.workspaceSize == 0) break;
+            } else selected[max_candidates - 1] = candidate;
+            break;
+        }
+    }
+    if (report.count == 0) return error.UnsupportedAlgorithm;
+    const candidates = selected[0..report.count];
+    var max_bytes: usize = 0;
+    for (candidates, 0..) |candidate, i| {
         report.workspace_bytes[i] = candidate.workspaceSize;
         try d.lt(api.cublasLtMatmulAlgoConfigGetAttribute(&candidate.algo, abi.CUBLASLT_ALGO_CONFIG_ID, &report.ids[i], @sizeOf(c_int), null));
         max_bytes = @max(max_bytes, candidate.workspaceSize);
-        report.count += 1;
-        if (report.count == max_candidates) break;
     }
-    if (report.count == 0) return error.UnsupportedAlgorithm;
     const allocator = std.heap.page_allocator;
     const input_bytes = d.m * d.k * (if (g.half) @as(usize, 2) else 4);
     const output_elements = d.m * d.n;
@@ -70,7 +82,6 @@ pub fn choose(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, w
     errdefer _ = api.cudaStreamSynchronize(stream);
     try d.runtime(api.cudaMemcpyAsync(x, input.ptr, input_bytes, abi.cudaMemcpyHostToDevice, stream));
     var times: [max_candidates][rounds]u64 = undefined;
-    const candidates = selected[0..report.count];
     // Check each algorithm against the original heuristic before comparing
     // its time. The hardware suite separately uses an independent FP64 oracle.
     for (candidates, 0..) |c, i| {
@@ -115,24 +126,33 @@ pub fn choose(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, w
             finalists[count] = i;
             count += 1;
         }
-        var samples: [max_candidates][singles]u64 = undefined;
-        for (0..singles) |r| {
-            for (0..count) |index| {
-                const i = finalists[(index + r) % count];
-                g.algorithm = candidates[i].algo;
-                g.workspace = candidates[i].workspaceSize;
-                try d.runtime(api.cudaEventRecord(start, stream));
-                try g.launch(api, d, lt, stream, workspace, w, x, y);
-                try d.runtime(api.cudaEventRecord(done, stream));
-                try d.runtime(api.cudaEventSynchronize(done));
-                var ms: f32 = undefined;
-                try d.runtime(api.cudaEventElapsedTime(&ms, start, done));
-                samples[i][r] = @intFromFloat(@round(ms * 1e6));
+        // Retain the p95 of every window. An isolated burst of interference
+        // in one window should not determine the lifetime of the model.
+        for (0..windows) |window| {
+            var samples: [max_candidates][singles]u64 = undefined;
+            for (0..singles) |r| {
+                for (0..count) |index| {
+                    const i = finalists[(index + r + window) % count];
+                    g.algorithm = candidates[i].algo;
+                    g.workspace = candidates[i].workspaceSize;
+                    try d.runtime(api.cudaEventRecord(start, stream));
+                    try g.launch(api, d, lt, stream, workspace, w, x, y);
+                    try d.runtime(api.cudaEventRecord(done, stream));
+                    try d.runtime(api.cudaEventSynchronize(done));
+                    var ms: f32 = undefined;
+                    try d.runtime(api.cudaEventElapsedTime(&ms, start, done));
+                    samples[i][r] = @intFromFloat(@round(ms * 1e6));
+                }
+            }
+            for (finalists[0..count]) |i| {
+                std.mem.sort(u64, &samples[i], {}, std.sort.asc(u64));
+                report.window_p95_ns[i][window] = samples[i][(singles * 95 + 99) / 100 - 1];
             }
         }
         for (finalists[0..count]) |i| {
-            std.mem.sort(u64, &samples[i], {}, std.sort.asc(u64));
-            report.single_p95_ns[i] = samples[i][(singles * 95 + 99) / 100 - 1];
+            var p95s = report.window_p95_ns[i];
+            std.mem.sort(u64, &p95s, {}, std.sort.asc(u64));
+            report.single_p95_ns[i] = p95s[windows / 2];
         }
         for (finalists[0..count]) |i| {
             const j = report.selected;

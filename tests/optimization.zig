@@ -469,9 +469,13 @@ test "latency tuning compares single calls only within the throughput bound" {
         try expect(chosen > 0 and g.workspace == 0);
         for (r.median_ns[0..r.count], 0..) |t, i| {
             const p95 = r.single_p95_ns[i];
+            var windows = r.window_p95_ns[i];
+            std.mem.sort(u64, &windows, {}, std.sort.asc(u64));
+            try expect(windows[1] == p95);
             if (t * 100 > best * 105) {
-                try expect(p95 == 0);
+                try expect(windows[2] == 0);
             } else {
+                try expect(windows[0] > 0);
                 try expect(p95 > chosen or (p95 == chosen and t >= r.median_ns[r.selected]));
             }
         }
