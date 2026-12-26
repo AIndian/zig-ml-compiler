@@ -25,7 +25,57 @@ pub const Options = struct {
     workspace_limit: usize = 8 * 1024 * 1024,
     /// Set false to exercise separate bias and ReLU even on capable hardware.
     fuse: bool = true,
+    /// Use the packed FP32 kernel for small 128-wide dense layers.
+    dense128: bool = true,
 };
+
+// The packed layout is private to the whole model. Limit it to a single
+// fused product so no other operation can interpret its weights as row-major.
+fn prepareDense128(model: anytype, options: Options, d: *Diagnostic) !bool {
+    const p = &model.plan;
+    if (p.steps.len == 0 or p.kernel_count != 1 or !options.dense128 or options.tune or
+        !options.fuse or options.precision != .fp32 or p.tensors[0].output_offset != null) return false;
+    const step = p.steps[0];
+    if (step.kind != .matmul or step.weights != 0 or step.bias != 128 * 128 or
+        !step.relu or step.alpha != 1 or p.param_len != 128 * 129) return false;
+    d.select(p, 0);
+    if (d.k != 128 or d.n != 128 or d.m > 64) return false;
+
+    // A system without PTX compilation can still execute a library product.
+    // Decide before packing. Other driver errors must reach the caller.
+    const api = model.api;
+    var module: Handle = null;
+    const rc = api.cuModuleLoadData(&module, @embedFile("cuda/dense128.ptx"));
+    switch (rc) {
+        abi.CUDA_ERROR_NO_BINARY_FOR_GPU,
+        abi.CUDA_ERROR_JIT_COMPILER_NOT_FOUND,
+        abi.CUDA_ERROR_UNSUPPORTED_PTX_VERSION,
+        abi.CUDA_ERROR_JIT_COMPILATION_DISABLED,
+        => return false,
+        else => try d.driver(rc),
+    }
+    model.module = module;
+    var kernel: Handle = null;
+    try d.driver(api.cuModuleGetFunction(&kernel, module, "dense128"));
+    model.products[0] = .{ .dense128_fn = kernel, .rows = @intCast(d.m), .fused = true };
+    model.fused_count = 1;
+    return true;
+}
+
+// Output order is [feature group][column tile][lane][four adjacent features].
+// The final 128 bias values in the copy remain in their original order.
+fn packDense128(dst: []f32, src: []const f32) void {
+    for (0..4) |group| {
+        for (0..32) |tile| {
+            for (0..32) |lane| {
+                const k = group * 32 + (lane / 4) * 4;
+                const col = tile * 4 + lane % 4;
+                const base = ((group * 32 + tile) * 32 + lane) * 4;
+                for (0..4) |j| dst[base + j] = src[(k + j) * 128 + col];
+            }
+        }
+    }
+}
 
 /// Preparation snapshots the schedule and uploads parameters exactly once.
 /// The caller can release both host inputs after this function returns.
@@ -44,7 +94,8 @@ pub fn prepare(api: *const Api, plan: anytype, params: []const f32, options: Opt
     // Initialize this device's primary context before cuBLASLt queries it.
     // cudaGetDevice and capability queries alone can leave it uninitialized.
     try d.runtime(api.cudaSetDevice(model.info.device));
-    try d.lt(api.cublasLtCreate(&model.lt));
+    const dense128 = try prepareDense128(&model, options, d);
+    if (!dense128) try d.lt(api.cublasLtCreate(&model.lt));
     model.weights = try d.allocate(api, model.weights_bytes);
     if (model.weights != null) {
         var stream: Handle = null;
@@ -52,9 +103,11 @@ pub fn prepare(api: *const Api, plan: anytype, params: []const f32, options: Opt
         defer _ = api.cudaStreamDestroy(stream);
         // Preserve all original parameter offsets, including those of f32
         // biases. Each half matrix uses the first half of its original slot.
-        const packed_params = if (options.precision == .fp16) try std.heap.page_allocator.dupe(f32, params) else null;
+        const packed_params = if (dense128 or options.precision == .fp16) try std.heap.page_allocator.dupe(f32, params) else null;
         defer if (packed_params) |p| std.heap.page_allocator.free(p);
-        if (packed_params) |p| {
+        if (dense128) {
+            packDense128(packed_params.?, params);
+        } else if (packed_params) |p| {
             for (plan.steps[0..plan.kernel_count]) |step| {
                 const off = step.weights orelse continue;
                 const len = plan.tensors[step.lhs].shape.cols * plan.tensors[step.result].shape.cols;
@@ -69,7 +122,7 @@ pub fn prepare(api: *const Api, plan: anytype, params: []const f32, options: Opt
         try d.runtime(api.cudaMemcpyAsync(model.weights, upload.ptr, model.weights_bytes, abi.cudaMemcpyHostToDevice, stream));
         try d.runtime(api.cudaStreamSynchronize(stream));
     }
-    if (plan.steps.len == 0) return model;
+    if (dense128 or plan.steps.len == 0) return model;
     for (plan.steps[0..plan.kernel_count], 0..) |step, i| {
         d.select(&plan, i);
         if (@max(d.m, d.n, d.k) > std.math.maxInt(i32) or plan.slots[step.result].len > std.math.maxInt(u32))
@@ -117,6 +170,10 @@ pub fn Prepared(comptime Plan: type) type {
         cast_fn: Handle = null,
         module: Handle = null,
         pointwise: Handle = null,
+
+        pub fn usesDense128(self: *const Self) bool {
+            return capacity != 0 and self.products[0].dense128_fn != null;
+        }
 
         /// Keep a distinct diagnostic alive for each concurrent request.
         pub fn request(self: *const Self, d: *Diagnostic) !request_mod.Request(Self) {

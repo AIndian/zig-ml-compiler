@@ -20,6 +20,12 @@ pub const cudaEventDefault = 0;
 pub const cudaEventBlockingSync = 1;
 pub const cudaEventDisableTiming = 2;
 
+// cuda.h driver statuses when PTX cannot be compiled on this installation.
+pub const CUDA_ERROR_NO_BINARY_FOR_GPU = 209;
+pub const CUDA_ERROR_JIT_COMPILER_NOT_FOUND = 221;
+pub const CUDA_ERROR_UNSUPPORTED_PTX_VERSION = 222;
+pub const CUDA_ERROR_JIT_COMPILATION_DISABLED = 223;
+
 // library_types.h, cublas_api.h and cublasLt.h
 pub const CUDA_R_32F = 0;
 pub const CUDA_R_16F = 2;

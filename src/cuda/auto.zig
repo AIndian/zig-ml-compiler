@@ -16,6 +16,8 @@ pub const Options = struct {
     cpu_pack_limit: usize = 1024 * 1024,
     /// Reuse a request-local CUDA graph when graph functions are available.
     replay: bool = true,
+    /// Match explicit preparation's 128-wide FP32 kernel policy.
+    dense128: bool = true,
     /// Shared additional wall-clock budget, checked between predictions.
     /// Zero keeps just the three initial passes.
     confirmation_ns: u64 = 50 * std.time.ns_per_ms,
@@ -41,6 +43,8 @@ pub const Decision = struct {
     cpu_packed_bytes: usize = 0,
     /// Whether the CUDA candidate used graph dispatch during calibration.
     replay: bool = false,
+    /// True only when the GPU candidate actually used the packed kernel.
+    dense128: bool = false,
 
     pub fn useStaging(self: Decision) bool {
         return self.device == .cuda and (self.staged_ns orelse return false) < self.direct_ns;
@@ -129,7 +133,16 @@ pub fn Auto(comptime Model: type) type {
             const limit = @min(options.workspace_limit, options.device_limit - @as(usize, @intCast(base)));
             if (base + limit > free) return error.DeviceOutOfMemory;
 
-            self.gpu = try cuda.prepare(api, Model.plan, self.params, .{ .workspace_limit = limit }, d);
+            self.gpu = try cuda.prepare(api, Model.plan, self.params, .{
+                .workspace_limit = limit,
+                .dense128 = options.dense128 and (!hit or cache.decision.dense128),
+            }, d);
+            // A cached GPU choice must use the measured implementation even
+            // if PTX compilation has become unavailable since calibration.
+            if (hit and cache.decision.dense128 != self.gpu.?.usesDense128()) {
+                cache.clear();
+                return error.CachedKernelUnavailable;
+            }
             self.request = try self.gpu.?.request(d);
             if (key.replay) try self.request.?.enableReplay();
             if (@sizeOf(Staging) != 0 and @sizeOf(Staging) <= options.pinned_limit and
@@ -150,7 +163,10 @@ pub fn Auto(comptime Model: type) type {
                 return;
             }
             self.decision = try self.calibrate(io, sample.?, options.confirmation_ns);
-            if (self.decision.reason == .measured) self.decision.replay = key.replay;
+            if (self.decision.reason == .measured) {
+                self.decision.replay = key.replay;
+                self.decision.dense128 = self.gpu.?.usesDense128();
+            }
             if (self.decision.reason == .measured and self.panels != null)
                 self.decision.cpu_packed_bytes = @sizeOf(Panels);
             if (self.decision.cpu_packed_bytes == 0 or self.decision.device != .cpu)

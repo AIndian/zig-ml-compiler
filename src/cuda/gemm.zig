@@ -8,6 +8,8 @@ const Api = abi.Api;
 const std = @import("std");
 
 pub const Gemm = struct {
+    dense128_fn: Handle = null,
+    rows: u32 = 0,
     op: Handle = null,
     w: Handle = null,
     x: Handle = null,
@@ -103,6 +105,12 @@ pub const Gemm = struct {
     }
 
     pub fn launch(g: *const Gemm, api: *const Api, d: *Diagnostic, lt: Handle, stream: Handle, workspace: Handle, w: Handle, x: Handle, y: Handle) !void {
+        if (g.dense128_fn) |kernel| {
+            var values = .{ x, w, y };
+            const args = [_]Handle{ @ptrCast(&values[0]), @ptrCast(&values[1]), @ptrCast(&values[2]) };
+            try d.driver(api.cuLaunchKernel(kernel, 8, g.rows, 1, 128, 1, 1, 0, stream, &args, null));
+            return;
+        }
         const alpha: f32 = 1;
         const beta: f32 = 0;
         try d.lt(api.cublasLtMatmul(lt, g.op, &alpha, w, g.w, x, g.x, &beta, y, g.y, y, g.y, &g.algorithm, workspace, g.workspace, stream));

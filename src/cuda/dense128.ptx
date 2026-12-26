@@ -1,0 +1,81 @@
+// Fused FP32 ReLU(XW + b) for K=N=128. Each row has eight blocks of 128
+// threads. One warp computes four columns. Eight lanes share each dot.
+.version 8.0
+.target sm_75
+.address_size 64
+
+.visible .entry dense128(.param .u64 input, .param .u64 weights, .param .u64 output)
+{
+    .reg .u32 %block, %row, %thread, %index, %warp, %part, %col;
+    .reg .u64 %in, %w, %out, %bias, %rowBytes, %colBytes, %offset;
+    .reg .f32 %x<16>, %v<16>, %acc, %b, %peer;
+    .reg .pred %skip;
+    ld.param.u64 %in, [input];
+    ld.param.u64 %w, [weights];
+    ld.param.u64 %out, [output];
+
+    mov.u32 %block, %ctaid.x;
+    mov.u32 %row, %ctaid.y;
+    mov.u32 %thread, %tid.x;
+    mad.lo.u32 %index, %block, 128, %thread;
+    shr.u32 %warp, %index, 5;
+    and.b32 %col, %thread, 3;
+    mad.lo.u32 %col, %warp, 4, %col;
+    and.b32 %part, %thread, 31;
+    shr.u32 %part, %part, 2;
+
+    mul.wide.u32 %rowBytes, %row, 512;
+    mul.wide.u32 %colBytes, %col, 4;
+    add.u64 %bias, %w, %colBytes;
+    ld.global.f32 %b, [%bias+65536];
+    add.u64 %out, %out, %rowBytes;
+    add.u64 %out, %out, %colBytes;
+    add.u64 %in, %in, %rowBytes;
+    mul.wide.u32 %offset, %part, 16;
+    add.u64 %in, %in, %offset;
+    mul.wide.u32 %offset, %index, 16;
+    add.u64 %w, %w, %offset;
+
+    // Four groups of 32 features. Each lane reads a vector of four
+    // features per group. Packed weights are contiguous across the warp.
+    mov.f32 %acc, 0f00000000;
+    ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%in+0];
+    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%w+0];
+    fma.rn.f32 %acc, %x0, %v0, %acc;
+    fma.rn.f32 %acc, %x1, %v1, %acc;
+    fma.rn.f32 %acc, %x2, %v2, %acc;
+    fma.rn.f32 %acc, %x3, %v3, %acc;
+    ld.global.v4.f32 {%x4, %x5, %x6, %x7}, [%in+128];
+    ld.global.v4.f32 {%v4, %v5, %v6, %v7}, [%w+16384];
+    fma.rn.f32 %acc, %x4, %v4, %acc;
+    fma.rn.f32 %acc, %x5, %v5, %acc;
+    fma.rn.f32 %acc, %x6, %v6, %acc;
+    fma.rn.f32 %acc, %x7, %v7, %acc;
+    ld.global.v4.f32 {%x8, %x9, %x10, %x11}, [%in+256];
+    ld.global.v4.f32 {%v8, %v9, %v10, %v11}, [%w+32768];
+    fma.rn.f32 %acc, %x8, %v8, %acc;
+    fma.rn.f32 %acc, %x9, %v9, %acc;
+    fma.rn.f32 %acc, %x10, %v10, %acc;
+    fma.rn.f32 %acc, %x11, %v11, %acc;
+    ld.global.v4.f32 {%x12, %x13, %x14, %x15}, [%in+384];
+    ld.global.v4.f32 {%v12, %v13, %v14, %v15}, [%w+49152];
+    fma.rn.f32 %acc, %x12, %v12, %acc;
+    fma.rn.f32 %acc, %x13, %v13, %acc;
+    fma.rn.f32 %acc, %x14, %v14, %acc;
+    fma.rn.f32 %acc, %x15, %v15, %acc;
+
+    // Exchange sums only with lanes assigned to the same column. Every
+    // lane participates in all three shuffles before the first four store.
+    shfl.sync.bfly.b32 %peer, %acc, 16, 31, 0xffffffff;
+    add.rn.f32 %acc, %acc, %peer;
+    shfl.sync.bfly.b32 %peer, %acc, 8, 31, 0xffffffff;
+    add.rn.f32 %acc, %acc, %peer;
+    shfl.sync.bfly.b32 %peer, %acc, 4, 31, 0xffffffff;
+    add.rn.f32 %acc, %acc, %peer;
+    setp.ne.u32 %skip, %part, 0;
+    @%skip ret;
+    add.rn.f32 %acc, %acc, %b;
+    max.f32 %acc, %acc, 0f00000000;
+    st.global.f32 [%out], %acc;
+    ret;
+}

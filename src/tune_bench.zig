@@ -167,6 +167,7 @@ fn measure(comptime shape: [3]usize, shift: usize, api: *cuda.Api, io: std.Io, w
         .tuned_prepare_ns = tune_ns,
         .capture_ns = capture_ns,
         .default_id = plain.products[0].algorithm_id,
+        .dense128 = plain.usesDense128(),
         .tuning = tuned.products[0].tuning,
         .zero_budget = zero.products[0].tuning,
         .workspace_bytes = tuned.workspace_bytes,

@@ -159,6 +159,7 @@ fn measure(comptime shape: [3]usize, shift: usize, queue_only: bool, api: *cuda.
         .request_bytes = req.buffer_bytes,
         .fused_count = model.fused_count,
         .algorithm_id = model.products[0].algorithm_id,
+        .dense128 = model.usesDense128(),
         .open_ns = open_ns,
         .prepare_ns = prepare_ns,
         .request_ns = request_ns,
