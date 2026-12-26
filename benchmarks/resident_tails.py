@@ -1,4 +1,4 @@
-"""Inspect single-call 256 x 2048 resident latency in three standard matrices."""
+"""Inspect 256 x 2048 resident latency in a series and an optional confirmation."""
 import argparse
 from contextlib import redirect_stdout
 from io import StringIO
@@ -51,13 +51,14 @@ def display(label, workers):
     return row["wall"]
 
 
-def report(paths):
+def report(paths, confirmation=()):
     qualify.require(len(paths) == 3, "expected three matrices")
+    qualify.require(len(confirmation) in (0, 3), "expected three confirmation matrices")
     expected = None
     seen, resident = set(), set()
     runs = []
     passed = 0
-    for path in paths:
+    for path in [*paths, *confirmation]:
         data = json.loads(path.read_bytes(), object_pairs_hook=check_streak.unique_fields)
         current = check_streak.environment(data)
         if expected is None:
@@ -73,24 +74,32 @@ def report(paths):
             resident.add(fingerprint)
         runs.append(workers)
 
-    print(expected[0], f"release checks {passed}/3")
+    print(expected[0], f"release checks {passed}/{len(runs)}")
     print(f"256 x 2048 resident, microseconds. Wall limit {LIMIT_NS/1000:.3f}.")
     print("Run.worker Calls WallP95 EventP95 P95(wall-event) WallOver BothOver LongestWallStreak WallP95Status")
-    p95s = []
-    for i, workers in enumerate(runs, 1):
-        for j, calls in enumerate(workers, 1):
-            display(f"{i}.{j}", [calls])
-        p95s.append(display(f"Run{i}", workers))
-    display("Pooled", [worker for workers in runs for worker in workers])
-    print("Repeated wall p95 regression", "YES" if min(p95s) > LIMIT_NS else "NO")
+    # The historical flag is defined for a fixed set of three matrices.
+    # Report it separately for each set, even when the pooled result differs.
+    for start in range(0, len(runs), 3):
+        group = runs[start:start + 3]
+        p95s = []
+        for i, workers in enumerate(group, start + 1):
+            for j, calls in enumerate(workers, 1):
+                display(f"{i}.{j}", [calls])
+            p95s.append(display(f"Run{i}", workers))
+        display("Pooled", [worker for workers in group for worker in workers])
+        print("Repeated wall p95 regression", "YES" if min(p95s) > LIMIT_NS else "NO")
+    if confirmation:
+        display("Combined", [worker for workers in runs for worker in workers])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", type=Path, nargs=3)
+    parser.add_argument("--confirm", type=Path, nargs=3, default=(),
+                        help="Additional series from the same build and environment")
     args = parser.parse_args()
     try:
-        report(args.files)
+        report(args.files, args.confirm)
     except (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, ArithmeticError) as exc:
         parser.error(f"Invalid evidence: {exc}")
 

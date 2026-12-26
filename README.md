@@ -3,13 +3,14 @@
 A Zig compiler for dense neural networks on CPUs and NVIDIA GPUs. The v1.0
 development build tests 22 workloads, exercises private CUDA context loss,
 and verifies signed packages during rollback. On a Ryzen 7 9800X3D and
-RTX 5090, [automatic dispatch](benchmarks/POOLED_P95.md) passed **73/75,
-75/75 and 74/75** latency trials under normal scheduling. All three runs
-met both GPU throughput targets. Pooled p95 improved on all four targeted
-GPU workloads. Three cleared the original regression check.
+RTX 5090, [automatic dispatch](benchmarks/RESIDENT.md) passed **73 to 75
+of 75** latency trials in each of six runs under normal scheduling.
+All six passed both GPU throughput targets and all 15 shape checks.
 
-**Production release is on hold.** The 256 × 2048 resident GPU workload
-still exceeds the earlier p95 limit. The [full-day run](benchmarks/V10.md#full-day-stress-test)
+The new [split-K option](docs/CUDA.md#split-k-for-wide-products) reduced
+pooled 256 × 2048 resident GPU p95 from 98.4 to 76.3 µs. **Production
+release is on hold.** All three confirmation runs exceeded the original
+69.08 µs limit. The [full-day run](benchmarks/V10.md#full-day-stress-test)
 covered an earlier build.
 
 The compiler imports fixed-shape ONNX models and exposes a versioned C interface.
@@ -29,6 +30,7 @@ Both paths use the same shape checks, fusion rules and memory planner.
 - [Qualification guide](docs/QUALIFICATION.md) covers the test matrix, full-day stress test, memory limits and worker restart.
 - [Packaging and rollback](docs/PACKAGING.md) explains archive creation, signing, verification and restoring an earlier build.
 - [GPU p95 and normal scheduling](benchmarks/POOLED_P95.md) covers residual fusion, latency tuning, queued replay and all nine new CPU and GPU runs.
+- [Resident GPU latency](benchmarks/RESIDENT.md) reports the 256 × 2048 split-K experiment, six qualification runs and the remaining release risks.
 - [Width-128 benchmarks](benchmarks/WIDTH128.md) compare the packed kernel with cuBLASLt and report the three consecutive qualification runs.
 - [GPU tail latency](benchmarks/GPU_TAILS.md) compares CUDA Graph replay with the [previous series](benchmarks/CONSISTENCY.md) and includes paired dispatch measurements.
 - [Repeated latency qualification](benchmarks/CONSISTENCY.md) compares three consecutive CPU and GPU runs with the [earlier measurements](benchmarks/LATENCY.md).

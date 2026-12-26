@@ -2,6 +2,8 @@
 
 December 26, 2026 · [Measured source](https://github.com/AIndian/zig-ml-compiler/tree/7fe8cd6) · [Previous build](WIDTH128.md) · [Qualification procedure](../docs/QUALIFICATION.md#performance-qualification)
 
+**Follow-up.** The [split-K report](RESIDENT.md) compares the remaining 256 × 2048 regression with this build in six more runs.
+
 **Three of the four original regressions cleared.** Automatic dispatch passed **73/75, 75/75 and 74/75** trials under normal scheduling. All 15 shapes and both GPU throughput checks passed in every run. The final build matched the previous build's 222/225 total. It reduced pooled p95 on all four targets, with the largest improvement on queued residual inference.
 
 **Release remains on hold.** Resident batch 256 at width 2048 still exceeds the original 69.08 µs limit in every run. Three workers account for most of the slow calls. A dedicated GPU run with synchronized host, device and clock traces is needed to distinguish runtime costs from shared desktop activity. This build has a short stress check. The [full-day run](V10.md#full-day-stress-test) covered an earlier build.

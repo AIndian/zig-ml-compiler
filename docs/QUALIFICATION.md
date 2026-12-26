@@ -1,6 +1,6 @@
 # Qualifying a Zig ML build
 
-A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [GPU p95 report](../benchmarks/POOLED_P95.md) covers the latest latency trials. The [earlier matrix](../benchmarks/MATRIX.md) describes the diagnostic runs. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
+A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [resident GPU report](../benchmarks/RESIDENT.md) follows the 256 × 2048 regression in the [previous trials](../benchmarks/POOLED_P95.md). The [earlier matrix](../benchmarks/MATRIX.md) describes the diagnostic runs. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
 
 ## Tested configurations
 
@@ -75,7 +75,7 @@ Before each group, the worker fills output buffers with NaNs to catch partial wr
 
 Start with `zig build qualify -Dcuda=true -Doptimize=fast -- 0 --smoke` to check the device and all 22 cases. This short run uses two warmups and 50 calls per mode. The evidence collector rejects smoke data.
 
-Use a clean checkout, an idle machine with `nvidia-smi` available and a fresh file for each run. Collect three standard matrices in sequence and verify them together. See the [GPU p95 report](../benchmarks/POOLED_P95.md) for the measured results.
+Use a clean checkout, an idle machine with `nvidia-smi` available and a fresh file for each run. Collect three standard matrices in sequence and verify them together. See the [resident GPU report](../benchmarks/RESIDENT.md) for the measured results.
 
 ```sh
 python -B benchmarks/qualify.py matrix-1.json --processes 5
@@ -93,6 +93,8 @@ The `dense128` field records the actual [packed kernel](CUDA.md#small-128-wide-d
 For packed models, `queued_replay` records [queued submission](CUDA.md#queuing-repeated-resident-calls). All 50 resident API calls per queued sample still execute, with the same input, output, timing boundary and completion wait. The first launch is immediate. Six graph launches each issue eight kernels, then one final launch handles the remainder. This changes host submission costs. Historical matrices used one host launch per call. Single-call measurements and automatic host calibration do not combine launches.
 
 The explicit GPU model uses `tune_latency` for products with 2²⁹ to fewer than 2³² multiply-adds in the large and sweep cases. This covers the 1,024 square and batch 256 at width 2,048. For these cases, the verifier recomputes the 5% shortlist and selects the lowest median of three single-call CUDA event p95 values, breaking ties by grouped median and candidate order. The verifier checks each finalist’s three windows against the stored median and preserves compatibility with earlier one-window data. The direct control uses the same tuned algorithm as the resident request. The 4,096 square keeps the grouped median rule. Automatic calibration keeps its default heuristic, and its warm latency is compared with the faster of CPU and the explicitly prepared GPU. Preparation is timed separately.
+
+The `split_k_enabled` flag identifies the [additional search policy](CUDA.md#split-k-for-wide-products). In the current matrix, only 256 × 2048 has both an eligible shape and sufficient workspace. The verifier checks the optional `split_k_index` against the last candidate slot and the workspace limit. A null index records fallback. An index matching the selection confirms actual use.
 
 The selector calibrates on separate inputs. For each shape and process, divide the automatic median by the lower of the CPU and host-to-host GPU medians. A ratio at or below 1.10 passes. The `--release` option requires all the following conditions.
 
@@ -117,6 +119,13 @@ For every GPU and automatic mode, the tool pools the five processes in each run,
 The comparison also combines the raw samples from all 15 workers per revision, then computes pooled wall and event statistics and the percentage change in wall time. One worker contributes 1/15 of the observations, enough to move pooled p95. The repeated-regression rule still uses the three separate run values. Inspect both measures when deciding whether a fix is robust.
 
 Use `--all` for the full comparison. With `--enforce`, exit code 1 indicates a repeated regression. Invalid evidence returns code 2. Passing this comparison and passing the [three-run release check](../benchmarks/check_streak.py) answer different questions. Investigate each flag before release.
+
+To inspect the 256 × 2048 resident calls separately, use the [worker report](../benchmarks/resident_tails.py). It checks three standard matrices and reports wall p95, event p95 and the p95 of per-call wall time minus event time. The latter includes timer and synchronization overhead and can reflect scheduling delays. It cannot isolate one cause. The tool counts calls over 69.08 µs and consecutive slow calls within a worker. The original reference is 62.8 µs plus 10%. The diagnostic keeps all observations. With `--confirm` it verifies six distinct matrices from the same build and environment, reports each three-run decision separately and pools all six sets of calls. Use the full comparison for enforcement.
+
+```sh
+python -B benchmarks/resident_tails.py matrix-1.json matrix-2.json matrix-3.json
+python -B benchmarks/resident_tails.py matrix-1.json matrix-2.json matrix-3.json --confirm matrix-4.json matrix-5.json matrix-6.json
+```
 
 ### Paired dispatch checks
 
@@ -149,6 +158,13 @@ To isolate [latency tuning](CUDA.md), compare grouped tuning against single-call
 ```sh
 ./zig-out/bin/replay-pairs --latency > tuning.jsonl
 python -B benchmarks/replay_pairs.py --latency tuning.jsonl
+```
+
+Use `--split-k` to compare the same 256 × 2048 resident request with both models tuned for single-call latency. The baseline disables the additional candidate. Both use one replay, the original event pair and a completion wait per sample. The verifier includes fallback in pooled results and counts paired wins only for processes that selected the additional candidate. Pass multiple output files to aggregate independent processes.
+
+```sh
+./zig-out/bin/replay-pairs --split-k > split.jsonl
+python -B benchmarks/replay_pairs.py --split-k split.jsonl
 ```
 
 To isolate host submission overhead, compare 50 separate graph launches with the same 50 kernel executions using the queue. The five cases cover all packed workloads in the matrix.

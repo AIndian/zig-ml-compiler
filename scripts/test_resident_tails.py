@@ -56,3 +56,20 @@ class ResidentTails(unittest.TestCase):
             path.write_text(json.dumps(test_streak.matrix(0)), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "duplicate resident"):
                 resident_tails.report([path] * 3)
+
+    def test_confirmation_reports_both_series_and_rejects_cross_series_duplicates(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as out:
+            files = [Path(tmp) / f"{i}.json" for i in range(6)]
+            for i, path in enumerate(files):
+                data = test_streak.matrix(i)
+                for j, worker in enumerate(data["runs"]):
+                    row = next(r for r in worker["rows"] if r["case"] == resident_tails.CASE)
+                    result = next(v for v in row["results"] if v["mode"] == "resident")
+                    result["wall_ns"] = [(80_000 if i < 3 else 52_000) + i*5 + j] * 1000
+                path.write_text(json.dumps(data), encoding="utf-8")
+            resident_tails.report(files[:3], files[3:])
+            self.assertIn("Repeated wall p95 regression YES", out.getvalue())
+            self.assertIn("Repeated wall p95 regression NO", out.getvalue())
+            self.assertIn("Combined 30000 80.013", out.getvalue())
+            with self.assertRaisesRegex(ValueError, "duplicate trial"):
+                resident_tails.report(files[:3], files[:3])
