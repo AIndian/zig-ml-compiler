@@ -6,13 +6,13 @@ const qualification = @import("qualify.zig");
 const ref = @import("bench_reference.zig");
 const clock = std.Io.Clock.awake;
 const alloc = std.heap.page_allocator;
-const Mode = enum { host, resident, queued };
-const Comparison = enum { replay, dense128, residual128 };
+const Mode = enum { host, resident, queued, direct };
+const Comparison = enum { replay, dense128, residual128, latency };
 const pairs = 20;
 const warmups = 20;
 const calls = 1000;
 
-fn measure(comptime s: qualification.Case, comptime mode: Mode, comparison: Comparison, api: *const cuda.Api, io: std.Io, out: *std.Io.Writer) !void {
+fn measure(comptime s: qualification.Case, comptime modes: []const Mode, comparison: Comparison, api: *const cuda.Api, io: std.Io, out: *std.Io.Writer) !void {
     const Model = s.model();
     const input = try alloc.create([Model.input_len]f32);
     defer alloc.destroy(input);
@@ -26,36 +26,65 @@ fn measure(comptime s: qualification.Case, comptime mode: Mode, comparison: Comp
 
     var d: cuda.Diagnostic = .{};
     errdefer std.debug.print("{any} {any}\n", .{ s, d });
-    // The dispatch comparison shares a model. The kernel comparison uses
-    // separate layouts for the same weights and captures both requests.
-    const compare_kernels = comparison != .replay;
+    // Match qualification. The old square model tunes grouped throughput
+    // and the old sweep model takes the first heuristic. Both candidates
+    // add the single-call pass, reusing one selection across modes.
+    const latency = comparison == .latency;
+    const compare_kernels = comparison == .dense128 or comparison == .residual128;
     var gpu = try cuda.prepare(api, Model.plan, params, .{
         .dense128 = comparison != .dense128,
         .residual128 = comparison != .residual128,
+        .tune = s.kind == .large,
     }, &d);
     defer gpu.deinit();
-    var alternate = if (compare_kernels) try cuda.prepare(api, Model.plan, params, .{}, &d) else null;
+    var alternate = if (comparison != .replay) try cuda.prepare(api, Model.plan, params, .{
+        .tune = s.kind == .large,
+        .tune_latency = latency,
+    }, &d) else null;
     defer if (alternate) |*model| model.deinit();
     const second = if (alternate) |*model| model else &gpu;
     if (compare_kernels and (gpu.usesDense128() or !second.usesDense128()))
         return error.ExpectedDense128Comparison;
     if (comparison == .residual128 and (!gpu.products[0].fused or !second.usesResidual128()))
         return error.ExpectedResidual128Comparison;
+    if (latency and (!gpu.products[0].fused or !second.products[0].fused))
+        return error.RequiresFusedControl;
     var baseline = try gpu.request(&d);
     defer baseline.deinit();
     var candidate = try second.request(&d);
     defer candidate.deinit();
     try baseline.upload(input);
     try candidate.upload(input);
-    if (compare_kernels) try baseline.enableReplay();
-    try candidate.enableReplay();
+    inline for (modes) |mode| {
+        if (mode != .direct) {
+            if (comparison != .replay) try baseline.enableReplay();
+            try candidate.enableReplay();
+        }
+        try measureBlocks(s, mode, comparison, &baseline, &candidate, input, output, expected, io, out);
+    }
+}
 
+fn measureBlocks(
+    comptime s: qualification.Case,
+    comptime mode: Mode,
+    comparison: Comparison,
+    baseline: anytype,
+    candidate: @TypeOf(baseline),
+    input: []const f32,
+    output: []f32,
+    expected: []const f32,
+    io: std.Io,
+    out: *std.Io.Writer,
+) !void {
     const group = if (mode == .queued) 50 else 1;
     var wall: [calls / group]u64 = undefined;
     var events: [wall.len]u64 = undefined;
     for (0..pairs) |pair| {
         for (0..2) |position| {
-            const req = if ((position + pair) % 2 == 1) &candidate else &baseline;
+            const is_candidate = (position + pair) % 2 == 1;
+            const req = if (is_candidate) candidate else baseline;
+            const model = req.model;
+            const product = &model.products[0];
             for (0..warmups + wall.len) |i| {
                 if (i == warmups) try ref.poison(req, output);
                 const submissions: usize = if (i < warmups) 1 else group;
@@ -63,6 +92,10 @@ fn measure(comptime s: qualification.Case, comptime mode: Mode, comparison: Comp
                 try req.begin();
                 if (mode == .host) {
                     try req.enqueueHost(input, output);
+                } else if (mode == .direct) {
+                    if (s.kind != .large) unreachable;
+                    try product.launch(req.api, req.diagnostic, model.lt, req.stream, req.workspace, model.weights, req.input, req.output);
+                    req.output_ready = true;
                 } else {
                     for (0..submissions) |_| try req.enqueue();
                 }
@@ -83,6 +116,12 @@ fn measure(comptime s: qualification.Case, comptime mode: Mode, comparison: Comp
                 .comparison = comparison,
                 .dense128 = req.model.usesDense128(),
                 .residual128 = req.model.usesResidual128(),
+                .tune = s.kind == .large,
+                .tune_latency = comparison == .latency and is_candidate,
+                .fused = product.fused,
+                .algorithm_id = product.algorithm_id,
+                .workspace_bytes = model.workspace_bytes,
+                .tuning = if (product.tuning.count != 0) product.tuning else null,
                 .replay = req.replay_enabled,
                 .warmups = warmups,
                 .calls_per_sample = group,
@@ -104,25 +143,32 @@ pub fn main(init: std.process.Init) !void {
         .dense128
     else if (args.len == 2 and std.mem.eql(u8, args[1], "--residual128"))
         .residual128
+    else if (args.len == 2 and std.mem.eql(u8, args[1], "--latency"))
+        .latency
     else
         return error.InvalidMode;
     var api = try cuda.Api.open();
     defer api.close();
     var buf: [8192]u8 = undefined;
     var out = std.Io.File.Writer.init(.stdout(), init.io, &buf);
+    if (comparison == .latency) {
+        try measure(.{ .kind = .large, .m = 1024, .k = 1024, .n = 1024 }, &.{ .direct, .resident }, comparison, &api, init.io, &out.interface);
+        try measure(.{ .kind = .sweep, .m = 256, .k = 2048, .n = 2048 }, &.{.resident}, comparison, &api, init.io, &out.interface);
+        return;
+    }
     const residual: qualification.Case = .{ .kind = .residual, .m = 16, .k = 128, .n = 128 };
     if (comparison == .residual128) {
         inline for (.{ Mode.host, Mode.resident, Mode.queued }) |mode| {
-            try measure(residual, mode, comparison, &api, init.io, &out.interface);
+            try measure(residual, &.{mode}, comparison, &api, init.io, &out.interface);
         }
         return;
     }
     inline for (.{ 1, 16 }) |batch| {
-        try measure(.{ .kind = .sweep, .m = batch, .k = 128, .n = 128 }, .queued, comparison, &api, init.io, &out.interface);
+        try measure(.{ .kind = .sweep, .m = batch, .k = 128, .n = 128 }, &.{.queued}, comparison, &api, init.io, &out.interface);
     }
-    try measure(.{ .kind = .sweep, .m = 64, .k = 128, .n = 128 }, .host, comparison, &api, init.io, &out.interface);
+    try measure(.{ .kind = .sweep, .m = 64, .k = 128, .n = 128 }, &.{.host}, comparison, &api, init.io, &out.interface);
     if (comparison == .dense128) return;
-    try measure(.{ .kind = .sweep, .m = 64, .k = 2048, .n = 2048 }, .resident, comparison, &api, init.io, &out.interface);
-    try measure(residual, .host, comparison, &api, init.io, &out.interface);
-    try measure(residual, .resident, comparison, &api, init.io, &out.interface);
+    try measure(.{ .kind = .sweep, .m = 64, .k = 2048, .n = 2048 }, &.{.resident}, comparison, &api, init.io, &out.interface);
+    try measure(residual, &.{.host}, comparison, &api, init.io, &out.interface);
+    try measure(residual, &.{.resident}, comparison, &api, init.io, &out.interface);
 }
