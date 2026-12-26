@@ -50,6 +50,34 @@ def eligible_dense128(case):
     return kind == "sweep" and k == n == 128 and m <= 64
 
 
+def latency_case(case):
+    kind, m, k, n = case
+    return kind in ("large", "sweep") and 2**29 <= m*k*n < 2**32
+
+
+def validate_tuning(row, latency):
+    t = row["tuning"]
+    require(isinstance(t, dict), "missing cuBLASLt tuning")
+    count, selected = t["count"], t["selected"]
+    times = t["median_ns"][:count]
+    workspace = t["workspace_bytes"][:count]
+    require(type(count) is int and 1 <= len(times) == count == len(workspace) <= 4
+            and all(type(ns) is int and ns > 0 for ns in times)
+            and all(type(b) is int and 0 <= b <= 8 << 20 for b in workspace)
+            and type(selected) is int and 0 <= selected < count
+            and workspace[selected] == row["workspace_bytes"], "invalid cuBLASLt selection")
+    best = times.index(min(times))
+    tails = t.get("single_p95_ns", [])[:count]
+    if latency:
+        finalists = [i for i in range(count) if times[i]*100 <= times[best]*105]
+        require(len(tails) == count and all(type(t) is int and (t > 0 if i in finalists else t == 0)
+                                             for i, t in enumerate(tails)), "invalid single-call p95")
+        best = min(finalists, key=lambda i: (tails[i], times[i], i))
+    else:
+        require(not any(tails), "unexpected single-call tuning")
+    require(best == selected, "invalid cuBLASLt selection")
+
+
 def validate_case(row, case, rep, balanced=False):
     kind, m, k, n = case
     require(row["case"] == dict(kind=kind, m=m, k=k, n=n), "missing or misordered workload")
@@ -62,9 +90,12 @@ def validate_case(row, case, rep, balanced=False):
     if "replay" in row or "replay_prepare_ns" in row:
         require(row.get("replay") is True and type(row.get("replay_prepare_ns")) is int
                 and row["replay_prepare_ns"] > 0, "invalid graph preparation")
+    residual = row.get("residual128", False)
+    require(type(residual) is bool and (not residual or
+            (kind == "residual" and row.get("dense128") is True)), "invalid residual128 dispatch")
     if "dense128" in row:
         require(type(row["dense128"]) is bool and
-                (not row["dense128"] or eligible_dense128(case) and row["workspace_bytes"] == 0),
+                (not row["dense128"] or (eligible_dense128(case) or residual) and row["workspace_bytes"] == 0),
                 "invalid dense128 dispatch")
     order = common.rotate(modes(case), rep + CASES.index(case))
     require([r["mode"] for r in row["results"]] == order, "incorrect mode order")
@@ -122,13 +153,12 @@ def validate_case(row, case, rep, balanced=False):
                         pilot = d[pilot_key]
                         require((pilot is None if disabled else type(pilot) is int and pilot > 0)
                                 and (count > 27 or pilot == d[time]), "inconsistent initial timing")
-    if kind == "large":
-        t = row["tuning"]
-        times = t["median_ns"][:t["count"]]
-        require(1 <= len(times) == t["count"] <= 4 and min(times) > 0
-                and times.index(min(times)) == t["selected"]
-                and t["workspace_bytes"][t["selected"]] == row["workspace_bytes"] <= 8 << 20,
-                "invalid cuBLASLt selection")
+    latency = row.get("tune_latency", False)
+    require(type(latency) is bool and (not latency or latency_case(case)), "invalid latency tuning policy")
+    if kind == "large" or latency:
+        validate_tuning(row, latency)
+    elif "tune_latency" in row:
+        require(row["tuning"] is None, "unexpected tuning")
 
 
 def worker_schedule(proc):
@@ -175,7 +205,7 @@ def collect(zig, repetitions, balanced=False):
                        "benchmarks/qualify.py", "benchmarks/cuda_collect.py"), "commit the sources first")
     meta = dict(revision=output("git", "rev-parse", "HEAD"), os=platform.platform(), zig=output(zig, "version"),
                 processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced, replay=True,
-                gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
+                tune_latency=True, gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
                               "--format=csv,noheader").splitlines()
@@ -198,6 +228,8 @@ def collect(zig, repetitions, balanced=False):
                     validate_case(row, case, rep, balanced)
                     if eligible_dense128(case):
                         meta.setdefault("dense128", row["dense128"])
+                    if case[0] == "residual":
+                        meta.setdefault("residual128", row["residual128"])
                     rows.append(row)
                     if sys.platform.startswith("linux"):
                         try:
@@ -252,13 +284,23 @@ def summarize(data, *, release=False):
     replay = uses_replay(data)
     if "dense128" in meta:
         require(type(meta["dense128"]) is bool, "invalid dense128 metadata")
+    if "residual128" in meta:
+        require(type(meta["residual128"]) is bool and "dense128" in meta, "invalid residual128 metadata")
+    if "tune_latency" in meta:
+        require(meta["tune_latency"] is True, "invalid latency tuning metadata")
     calls = 0
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
         for case, row in zip(common.rotate(CASES, rep*5), run["rows"], strict=True):
             require(("replay" in row) == replay, "inconsistent graph replay records")
+            require(("tune_latency" in row) == ("tune_latency" in meta)
+                    and row.get("tune_latency", False) is (meta.get("tune_latency", False) and latency_case(case)),
+                    "inconsistent latency tuning records")
+            residual = meta.get("residual128", False) and case[0] == "residual"
+            require(("residual128" in row) == ("residual128" in meta)
+                    and row.get("residual128", False) is residual, "inconsistent residual128 records")
             require(("dense128" in row) == ("dense128" in meta) and
-                    ("dense128" not in row or row["dense128"] is (meta["dense128"] and eligible_dense128(case))),
+                    ("dense128" not in row or row["dense128"] is (residual or meta["dense128"] and eligible_dense128(case))),
                     "inconsistent dense128 records")
             validate_case(row, case, rep, balanced)
             require(row["gpu"] == gpu and row["zig"] == meta["zig"], "device or toolchain changed")

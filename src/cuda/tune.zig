@@ -7,16 +7,19 @@ const Handle = abi.Handle;
 const max_candidates = 4;
 const rounds = 5;
 const group = 8;
+const singles = 40;
 
 pub const Report = struct {
     count: usize = 0,
     ids: [max_candidates]c_int = @splat(-1),
     workspace_bytes: [max_candidates]usize = @splat(0),
     median_ns: [max_candidates]u64 = @splat(0),
+    /// Zero for algorithms excluded by the throughput bound or when disabled.
+    single_p95_ns: [max_candidates]u64 = @splat(0),
     selected: usize = 0,
 };
 
-pub fn choose(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, w: Handle, choices: []const abi.Heuristic, limit: usize) !void {
+pub fn choose(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, w: Handle, choices: []const abi.Heuristic, limit: usize, latency: bool) !void {
     var selected: [max_candidates]*const abi.Heuristic = undefined;
     var max_bytes: usize = 0;
     var report: Report = .{};
@@ -100,6 +103,43 @@ pub fn choose(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, w
         std.mem.sort(u64, &times[i], {}, std.sort.asc(u64));
         report.median_ns[i] = times[i][rounds / 2];
         if (report.median_ns[i] < report.median_ns[report.selected]) report.selected = i;
+    }
+    if (latency) {
+        // A burst amortizes launch gaps. Measure one product per event pair
+        // as well, rotating the finalists to share any drift in GPU load.
+        const best = report.median_ns[report.selected];
+        var finalists: [max_candidates]usize = undefined;
+        var count: usize = 0;
+        for (report.median_ns[0..report.count], 0..) |ns, i| {
+            if (ns - best > best / 20) continue;
+            finalists[count] = i;
+            count += 1;
+        }
+        var samples: [max_candidates][singles]u64 = undefined;
+        for (0..singles) |r| {
+            for (0..count) |index| {
+                const i = finalists[(index + r) % count];
+                g.algorithm = candidates[i].algo;
+                g.workspace = candidates[i].workspaceSize;
+                try d.runtime(api.cudaEventRecord(start, stream));
+                try g.launch(api, d, lt, stream, workspace, w, x, y);
+                try d.runtime(api.cudaEventRecord(done, stream));
+                try d.runtime(api.cudaEventSynchronize(done));
+                var ms: f32 = undefined;
+                try d.runtime(api.cudaEventElapsedTime(&ms, start, done));
+                samples[i][r] = @intFromFloat(@round(ms * 1e6));
+            }
+        }
+        for (finalists[0..count]) |i| {
+            std.mem.sort(u64, &samples[i], {}, std.sort.asc(u64));
+            report.single_p95_ns[i] = samples[i][(singles * 95 + 99) / 100 - 1];
+        }
+        for (finalists[0..count]) |i| {
+            const j = report.selected;
+            const p95 = report.single_p95_ns;
+            if (p95[i] < p95[j] or (p95[i] == p95[j] and report.median_ns[i] < report.median_ns[j]))
+                report.selected = i;
+        }
     }
     g.algorithm = candidates[report.selected].algo;
     g.workspace = candidates[report.selected].workspaceSize;

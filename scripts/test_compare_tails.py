@@ -53,7 +53,32 @@ class CompareTails(unittest.TestCase):
             report = text.getvalue()
             self.assertIn("queued p95 | 1.000 | 1.200 1.200 1.200 | +20.0% | 0.800 0.900", report)
             self.assertIn("auto p95 | 0.010 | 0.020 0.020 0.020 | +100.0% | -", report)
+            self.assertIn("0.010 0.020 | +100.0% | - | REVIEW", report)
             self.assertNotIn("queued median", report)
+
+    def test_pooled_tail_can_rise_without_a_repeated_regression(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as text:
+            paths = [Path(tmp) / f"{i}.json" for i in range(6)]
+            for i, path in enumerate(paths):
+                data = test_streak.matrix(i)
+                if i >= 3:
+                    data["metadata"]["revision"] = "b" * 40
+                # Two runs have a 1 µs median and a 2 µs p95. The third is
+                # slow enough to set pooled p95 and shift pooled median to 2 µs.
+                times = [50000]*11 + [100000]*9
+                if i % 3 == 2:
+                    times = [200000 if i == 2 else 300000]*20
+                for run in data["runs"]:
+                    row = next(r for r in run["rows"] if r["case"]["kind"] == "residual")
+                    queued = next(r for r in row["results"] if r["mode"] == "queued")
+                    queued.update(wall_ns=times, event_ns=[t//2 for t in times])
+                path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(compare_tails.compare(paths[:3], paths[3:], show_all=True), 0)
+        report = text.getvalue()
+        self.assertIn("queued median | 1.000 | 1.000 1.000 6.000 | +0.0% | 0.500 0.500 | "
+                      "1.000 1.000 4.000 | 2.000 2.000 | +0.0% | 1.000 1.000 | -", report)
+        self.assertIn("queued p95 | 2.000 | 2.000 2.000 6.000 | +0.0% | 1.000 1.000 | "
+                      "2.000 2.000 4.000 | 4.000 6.000 | +50.0% | 2.000 3.000 | -", report)
 
     def test_require_different_revisions_and_matching_environment(self):
         for new, reason in [(("a", "host"), "different revisions"),

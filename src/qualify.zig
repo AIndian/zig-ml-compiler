@@ -130,7 +130,10 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
     var d: cuda.Diagnostic = .{};
     errdefer std.debug.print("Qualification failure {any} {any}\n", .{ s, d });
     const start_gpu = clock.now(io);
-    var gpu = try cuda.prepare(api, Model.plan, params, .{ .tune = s.kind == .large }, &d);
+    // Spend the single-call tuning budget on compute-heavy latency cases.
+    // The sustained 4096 product still optimizes grouped throughput.
+    const latency = (s.kind == .large or s.kind == .sweep) and s.m * s.k * s.n >= 1 << 29 and s.m * s.k * s.n < 1 << 32;
+    var gpu = try cuda.prepare(api, Model.plan, params, .{ .tune = s.kind == .large, .tune_latency = latency }, &d);
     defer gpu.deinit();
     var req = try gpu.request(&d);
     defer req.deinit();
@@ -166,12 +169,13 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         fill(input, 0);
         // Calibration creates a second default model and request even when
         // it decides to release them and reuse the CPU plan.
-        device_bytes *= 2;
+        device_bytes += device_bytes - gpu.workspace_bytes + runner.decision.workspace_bytes;
     }
-    if (s.kind == .large) {
+    if (s.kind == .large or latency) {
         const report = gpu.products[0].tuning;
         if (report.count == 0) return error.MissingTuning;
-        device_bytes += std.mem.max(usize, report.workspace_bytes[0..report.count]) - gpu.workspace_bytes;
+        const peak = std.mem.max(usize, report.workspace_bytes[0..report.count]);
+        device_bytes = @max(device_bytes, gpu.weights_bytes + req.buffer_bytes - gpu.workspace_bytes + peak);
     }
 
     const modes: []const Mode = switch (s.kind) {
@@ -261,11 +265,13 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .replay_prepare_ns = replay_prepare_ns,
         .replay = req.replay_enabled,
         .dense128 = gpu.usesDense128(),
+        .residual128 = gpu.usesResidual128(),
         .first_cpu_ns = first_cpu,
         .first_host_ns = first_host,
         .explicit_device_bytes = device_bytes,
         .workspace_bytes = gpu.workspace_bytes,
-        .tuning = if (s.kind == .large) gpu.products[0].tuning else null,
+        .tune_latency = latency,
+        .tuning = if (s.kind == .large or latency) gpu.products[0].tuning else null,
         .calibration_ns = calibration_ns,
         .decision = if (s.kind == .sweep) runner.decision else null,
         .results = results[0..modes.len],

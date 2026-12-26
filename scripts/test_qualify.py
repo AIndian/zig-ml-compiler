@@ -29,6 +29,47 @@ def fixture(index):
 
 
 class Matrix(unittest.TestCase):
+    def test_latency_selection_bounds_throughput_and_breaks_ties(self):
+        for idx in (16, 17):
+            row = fixture(idx)
+            t = dict(count=4, selected=1, median_ns=[100, 105, 106, 105],
+                     workspace_bytes=[0]*4, single_p95_ns=[150, 120, 0, 120])
+            row.update(tune_latency=True, tuning=t)
+            qualify.validate_case(row, qualify.CASES[idx], 0)
+            for bad in (dict(selected=0), dict(selected=3), dict(single_p95_ns=[150, 120, 110, 120]),
+                        dict(single_p95_ns=[150, 0, 0, 120]), dict(single_p95_ns=[120, 120, 0, 120]),
+                        dict(single_p95_ns=[]), dict(workspace_bytes=[0, 0, 0, 1 << 24])):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    qualify.validate_case(row | dict(tuning=t | bad), qualify.CASES[idx], 0)
+        with self.assertRaisesRegex(ValueError, "latency tuning"):
+            qualify.validate_case(fixture(18) | dict(tune_latency=True), qualify.CASES[18], 0)
+
+    def test_residual_dispatch_and_latency_policy_are_consistent(self):
+        data, _ = self.matrix()
+        data["metadata"].update(residual128=True, dense128=True, tune_latency=True)
+        for run in data["runs"]:
+            for row in run["rows"]:
+                c = row["case"]
+                residual = c["kind"] == "residual"
+                latency = c["m"]*c["n"]*c["k"] == 2**30
+                row.update(residual128=residual, tune_latency=latency)
+                row["dense128"] = row["decision"]["dense128"] = residual or (
+                    c["kind"] == "sweep" and c["m"] <= 64 and c["k"] == 128)
+                if latency:
+                    row["tuning"]["single_p95_ns"] = [0, 8]
+                elif c["kind"] != "large":
+                    row["tuning"] = None
+        with redirect_stdout(StringIO()):
+            self.assertTrue(qualify.summarize(data, release=True))
+        rows = data["runs"][0]["rows"]
+        for idx, key in [(21, "residual128"), (21, "dense128"), (16, "tune_latency"), (0, "residual128")]:
+            old = rows[idx].pop(key)
+            with self.subTest(idx=idx, key=key), self.assertRaises(ValueError):
+                qualify.summarize(data)
+            rows[idx][key] = old
+        with self.assertRaisesRegex(ValueError, "residual128"):
+            qualify.validate_case(rows[2] | dict(residual128=True), qualify.CASES[2], 0)
+
     def test_dense128_coverage_and_implementation_match(self):
         data, _ = self.matrix()
         data["metadata"]["dense128"] = True

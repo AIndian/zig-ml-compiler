@@ -456,6 +456,33 @@ test "bounded algorithm measurements honor a zero budget and preserve both layer
     try same(f32, &answer, &y);
 }
 
+test "latency tuning compares single calls only within the throughput bound" {
+    var api = try cuda.Api.open();
+    defer api.close();
+    var d: cuda.Diagnostic = .{};
+    var model = try cuda.prepare(&api, Model.plan, &params, .{ .tune_latency = true, .workspace_limit = 0 }, &d);
+    defer model.deinit();
+    for (model.products[0..Model.kernel_count]) |g| {
+        const r = g.tuning;
+        const best = std.mem.min(u64, r.median_ns[0..r.count]);
+        const chosen = r.single_p95_ns[r.selected];
+        try expect(chosen > 0 and g.workspace == 0);
+        for (r.median_ns[0..r.count], 0..) |t, i| {
+            const p95 = r.single_p95_ns[i];
+            if (t * 100 > best * 105) {
+                try expect(p95 == 0);
+            } else {
+                try expect(p95 > chosen or (p95 == chosen and t >= r.median_ns[r.selected]));
+            }
+        }
+    }
+    var req = try model.request(&d);
+    defer req.deinit();
+    var y: [2]f32 = undefined;
+    try req.run(&x, &y);
+    try same(f32, &answer, &y);
+}
+
 test "FP16 rounds both operands but preserves FP32 outputs, biases and graph replay" {
     var api = try cuda.Api.open();
     defer api.close();

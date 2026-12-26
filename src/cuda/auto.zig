@@ -18,6 +18,7 @@ pub const Options = struct {
     replay: bool = true,
     /// Match explicit preparation's 128-wide FP32 kernel policy.
     dense128: bool = true,
+    residual128: bool = true,
     /// Shared additional wall-clock budget, checked between predictions.
     /// Zero keeps just the three initial passes.
     confirmation_ns: u64 = 50 * std.time.ns_per_ms,
@@ -45,6 +46,7 @@ pub const Decision = struct {
     replay: bool = false,
     /// True only when the GPU candidate actually used the packed kernel.
     dense128: bool = false,
+    workspace_bytes: usize = 0,
 
     pub fn useStaging(self: Decision) bool {
         return self.device == .cuda and (self.staged_ns orelse return false) < self.direct_ns;
@@ -136,6 +138,7 @@ pub fn Auto(comptime Model: type) type {
             self.gpu = try cuda.prepare(api, Model.plan, self.params, .{
                 .workspace_limit = limit,
                 .dense128 = options.dense128 and (!hit or cache.decision.dense128),
+                .residual128 = options.residual128,
             }, d);
             // A cached GPU choice must use the measured implementation even
             // if PTX compilation has become unavailable since calibration.
@@ -166,6 +169,7 @@ pub fn Auto(comptime Model: type) type {
             if (self.decision.reason == .measured) {
                 self.decision.replay = key.replay;
                 self.decision.dense128 = self.gpu.?.usesDense128();
+                self.decision.workspace_bytes = self.gpu.?.workspace_bytes;
             }
             if (self.decision.reason == .measured and self.panels != null)
                 self.decision.cpu_packed_bytes = @sizeOf(Panels);

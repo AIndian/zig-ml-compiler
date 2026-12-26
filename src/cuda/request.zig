@@ -54,7 +54,9 @@ pub fn Request(comptime Model: type) type {
             try d.runtime(api.cudaGetDevice(&device));
             if (device != model.info.device) return error.WrongDevice;
             const p = &model.plan;
-            const sizes = [_]usize{ p.input_len * 4, p.output_len * 4, p.scratch_len * 4, model.workspace_bytes, model.cast_bytes };
+            // A fused residual never materializes the plan's intermediate.
+            const scratch_len = if (model.usesResidual128()) 0 else p.scratch_len;
+            const sizes = [_]usize{ p.input_len * 4, p.output_len * 4, scratch_len * 4, model.workspace_bytes, model.cast_bytes };
             var total: usize = 0;
             for (sizes) |bytes| total = try std.math.add(usize, total, bytes);
             var req: Self = .{ .model = model, .api = api, .diagnostic = d, .buffer_bytes = total };
@@ -342,6 +344,12 @@ pub fn Request(comptime Model: type) type {
             const model = self.model;
             const p = &model.plan;
             const d = self.diagnostic;
+            // Both packed variants consume the input and write the sole output.
+            // Use the supplied addresses for borrowed buffers as well as replay.
+            if (p.steps.len != 0 and model.usesDense128()) {
+                d.select(p, 0);
+                return model.products[0].launch(self.api, d, model.lt, self.stream, self.workspace, model.weights, x, y);
+            }
             if (p.steps.len != 0) for (p.steps[0..p.kernel_count], 0..) |step, i| {
                 d.select(p, i);
                 const src = self.tensor(step.lhs, x, y);

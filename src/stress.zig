@@ -240,6 +240,7 @@ const Run = struct {
         const alloc = heap.allocator();
         var cases: [shapes.len]Case = undefined;
         var dense128: [shapes.len]bool = undefined;
+        var residual128: [shapes.len]bool = undefined;
         var built: usize = 0;
         defer for (cases[0..built]) |*case| case.deinit(alloc);
         for (&cases, shapes, 0..) |*case, s, i| {
@@ -247,6 +248,7 @@ const Run = struct {
             try case.init(api, alloc, s);
             built += 1;
             dense128[i] = case.gpu.usesDense128();
+            residual128[i] = case.gpu.usesResidual128();
             for (0..warmups) |_| try case.run(io);
             case.totals = .{};
         }
@@ -261,6 +263,7 @@ const Run = struct {
             .interval = interval,
             .shapes = shapes,
             .dense128 = dense128,
+            .residual128 = residual128,
             .warmups = warmups,
             .gpu = cases[0].gpu.info,
             .zig = @import("builtin").zig_version_string,

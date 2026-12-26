@@ -55,12 +55,12 @@ pub const Gemm = struct {
             const alignment: u32 = @intCast(std.math.gcd(256, off * 4));
             try d.lt(api.cublasLtMatmulPreferenceSetAttribute(pref, attr, &alignment, @sizeOf(u32)));
         }
-        const tune_weights = if (options.tune) ctx.offset(weights, step.weights.?) else null;
+        const tune_weights = if (options.tune or options.tune_latency) ctx.offset(weights, step.weights.?) else null;
         const bias = if (step.bias) |off| ctx.offset(weights, off) else null;
         // For non-unit scales apply alpha to the finished dot on the device.
         // A library algorithm may otherwise apply it before accumulation.
         if (step.alpha == 1 and options.fuse and (bias != null or step.relu)) {
-            if (g.select(api, lt, pref, d, limit, tune_weights, bias, step.relu)) |_| {
+            if (g.select(api, lt, pref, d, limit, tune_weights, options.tune_latency, bias, step.relu)) |_| {
                 g.fused = true;
                 return g;
             } else |err| {
@@ -72,11 +72,11 @@ pub const Gemm = struct {
                 d.status = 0;
             }
         }
-        try g.select(api, lt, pref, d, limit, tune_weights, null, false);
+        try g.select(api, lt, pref, d, limit, tune_weights, options.tune_latency, null, false);
         return g;
     }
 
-    fn select(g: *Gemm, api: *const Api, lt: Handle, pref: Handle, d: *Diagnostic, limit: usize, tune_weights: Handle, bias: Handle, relu: bool) !void {
+    fn select(g: *Gemm, api: *const Api, lt: Handle, pref: Handle, d: *Diagnostic, limit: usize, tune_weights: Handle, latency: bool, bias: Handle, relu: bool) !void {
         try d.lt(api.cublasLtMatmulDescCreate(&g.op, if (g.half) abi.CUBLAS_COMPUTE_32F else abi.CUBLAS_COMPUTE_32F_PEDANTIC, abi.CUDA_R_32F));
         if (bias != null or relu) {
             const epilogue: c_int = if (bias != null)
@@ -91,7 +91,7 @@ pub const Gemm = struct {
         try d.lt(api.cublasLtMatmulAlgoGetHeuristic(lt, g.op, g.w, g.x, g.y, g.y, pref, results.len, &results, &count));
         const choices = results[0..@intCast(count)];
         if (tune_weights) |w| {
-            try @import("tune.zig").choose(g, api, d, lt, w, choices, limit);
+            try @import("tune.zig").choose(g, api, d, lt, w, choices, limit, latency);
             return;
         }
         for (choices) |*candidate| {

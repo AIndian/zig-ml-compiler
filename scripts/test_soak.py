@@ -62,16 +62,48 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing CUDA replay policy"):
             self.verify(rows)
 
-    def test_dense128_worker_must_use_the_packed_path_on_all_three_batches(self):
+    def packed_sample(self):
         rows = list(sample(soak.SHAPES + soak.DENSE128))
         rows[0].update(replay=True, dense128=True)
         rows[1].update(replay_per_round=1, dense128=[False]*5 + [True]*3)
         for row in rows[2:4]:
             for t in row["totals"]:
                 t["replays"] = t["rounds"]
-        self.assertEqual(self.verify(rows)["dense128_requests"], 18)
+        return rows
+
+    def test_dense128_worker_must_use_the_packed_path_on_all_three_batches(self):
+        rows = self.packed_sample()
+        result = self.verify(rows)
+        self.assertEqual(result["dense128_requests"], 18)
+        self.assertEqual(result["residual128_requests"], 0)
         rows[1]["dense128"][-1] = False
         with self.assertRaisesRegex(ValueError, "dense128 coverage"):
+            self.verify(rows)
+
+    def test_residual128_is_a_subset_of_packed_requests(self):
+        rows = self.packed_sample()
+        rows[0]["residual128"] = True
+        rows[1]["dense128"][2] = True
+        with self.assertRaisesRegex(ValueError, "residual128 coverage"):
+            self.verify(rows)
+        rows[1]["residual128"] = [False, False, True] + [False]*5
+        result = self.verify(rows)
+        self.assertEqual(result["dense128_requests"], 24)
+        self.assertEqual(result["residual128_requests"], 6)
+        for key, index, value in (("dense128", 2, False), ("residual128", 2, False),
+                                  ("residual128", 3, True), ("residual128", 2, 1)):
+            with self.subTest(key=key, index=index, value=value):
+                old = rows[1][key][index]
+                rows[1][key][index] = value
+                with self.assertRaisesRegex(ValueError, f"{key} coverage"):
+                    self.verify(rows)
+                rows[1][key][index] = old
+        rows[0]["residual128"] = 1
+        with self.assertRaisesRegex(ValueError, "invalid residual128 metadata"):
+            self.verify(rows)
+        del rows[0]["residual128"]
+        rows[1]["dense128"][2] = False
+        with self.assertRaisesRegex(ValueError, "unexpected residual128 metadata"):
             self.verify(rows)
 
     def test_integrity(self):

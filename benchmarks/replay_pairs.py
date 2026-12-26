@@ -10,12 +10,15 @@ else:
     from qualify import require, stats
 
 
-def summarize(rows, *, dense128=False, additional=()):
+def summarize(rows, *, dense128=False, residual128=False, additional=()):
+    require(not (dense128 and residual128), "specify one kernel comparison")
     cases = [("sweep", 1, 128, "queued"), ("sweep", 16, 128, "queued"),
              ("sweep", 64, 128, "host"), ("sweep", 64, 2048, "resident"),
              ("residual", 16, 128, "host"), ("residual", 16, 128, "resident")]
     if dense128:
         cases = cases[:3]
+    elif residual128:
+        cases = cases[-2:] + [("residual", 16, 128, "queued")]
     reports = [rows, *additional]
     require(all(len(report) == len(cases) * 40 for report in reports), "expected 20 complete pairs per case")
     fingerprints = set()
@@ -23,8 +26,9 @@ def summarize(rows, *, dense128=False, additional=()):
         fingerprint = tuple(tuple(row["wall_ns"]) for row in report)
         require(fingerprint not in fingerprints, "reused wall samples")
         fingerprints.add(fingerprint)
-    if dense128:
-        print("Microseconds per call, cuBLASLt then packed dense128, both with graph replay. "
+    if dense128 or residual128:
+        kernels = "cuBLASLt plus add then packed residual128" if residual128 else "cuBLASLt then packed dense128"
+        print(f"Microseconds per call, {kernels}, both with graph replay. "
               "Wins count lower packed wall times per pair.")
     else:
         print("Microseconds per call, ordinary then replay. Wins count lower replay wall times per pair.")
@@ -40,15 +44,22 @@ def summarize(rows, *, dense128=False, additional=()):
                     and row["gpu"] == rows[0]["gpu"] and row["checked"] == m * width,
                     "wrong case, device or output count")
             require(row["pair"] == pair and row["position"] == position
-                    and row["replay"] is (dense128 or candidate),
+                    and row["replay"] is (dense128 or residual128 or candidate),
                     "wrong pair order")
-            if dense128:
-                require(row.get("comparison") == "dense128" and row.get("dense128") is candidate,
+            if residual128:
+                require(row.get("comparison") == "residual128" and row.get("dense128") is candidate
+                        and row.get("residual128") is candidate,
+                        "expected alternating cuBLASLt plus add and packed residual128 kernels")
+            elif dense128:
+                require(row.get("comparison") == "dense128" and row.get("dense128") is candidate
+                        and row.get("residual128", False) is False,
                         "expected alternating cuBLASLt and packed dense128 kernels")
             else:
                 # Older dispatch comparisons predate the packed kernel.
                 require(row.get("comparison", "replay") == "replay"
-                        and row.get("dense128") is rows[i*40].get("dense128"),
+                        and row.get("dense128") is rows[i*40].get("dense128")
+                        and row.get("residual128") is rows[i*40].get("residual128")
+                        and row.get("residual128", False) is (kind == "residual" and row.get("dense128", False)),
                         "dispatch pair must use the same kernel")
             require(row["warmups"] == 20 and row["calls_per_sample"] == group, "wrong block size")
             for clock in ("wall_ns", "event_ns"):
@@ -70,7 +81,9 @@ def summarize(rows, *, dense128=False, additional=()):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", type=Path, nargs="+", help="One or more matching diagnostic runs")
-    parser.add_argument("--dense128", action="store_true", help="Compare replayed cuBLASLt and packed kernels")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dense128", action="store_true", help="Compare replayed cuBLASLt and packed kernels")
+    mode.add_argument("--residual128", action="store_true", help="Compare replayed cuBLASLt plus add and fused residual")
     args = parser.parse_args()
     first, *others = [[json.loads(line) for line in path.read_bytes().splitlines()] for path in args.reports]
-    summarize(first, dense128=args.dense128, additional=others)
+    summarize(first, dense128=args.dense128, residual128=args.residual128, additional=others)

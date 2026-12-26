@@ -19,6 +19,9 @@ pub const Precision = enum { fp32, fp16 };
 pub const Options = struct {
     /// Measure a bounded set of cuBLASLt algorithms during preparation.
     tune: bool = false,
+    /// Also compare single-call p95 for algorithms within 5% of the
+    /// fastest grouped median. Implies tune and adds preparation work.
+    tune_latency: bool = false,
     /// Only the product operands change precision. Bias and results stay f32.
     precision: Precision = .fp32,
     /// Maximum additional cuBLASLt bytes per concurrent request.
@@ -27,17 +30,39 @@ pub const Options = struct {
     fuse: bool = true,
     /// Use the packed FP32 kernel for small 128-wide dense layers.
     dense128: bool = true,
+    /// Also allow the packed kernel to add the original input after ReLU.
+    residual128: bool = true,
+};
+
+// Keep the direct dense kernel free of extra loads, launch arguments and
+// runtime branches. The PTX comments mark the residual-only instructions.
+const dense128_ptx = @embedFile("cuda/dense128.ptx");
+const residual128_ptx = blk: {
+    @setEvalBranchQuota(50_000);
+    var source = dense128_ptx.*;
+    const count = std.mem.replace(u8, dense128_ptx, "//+ ", "    ", &source);
+    if (count != 3) @compileError("expected a residual address, load and add in dense128.ptx");
+    break :blk source;
 };
 
 // The packed layout is private to the whole model. Limit it to a single
 // fused product so no other operation can interpret its weights as row-major.
 fn prepareDense128(model: anytype, options: Options, d: *Diagnostic) !bool {
     const p = &model.plan;
-    if (p.steps.len == 0 or p.kernel_count != 1 or !options.dense128 or options.tune or
+    if (p.steps.len == 0 or p.kernel_count == 0 or p.kernel_count > 2 or !options.dense128 or options.tune or options.tune_latency or
         !options.fuse or options.precision != .fp32 or p.tensors[0].output_offset != null) return false;
     const step = p.steps[0];
-    if (step.kind != .matmul or step.weights != 0 or step.bias != 128 * 128 or
+    if (step.kind != .matmul or step.lhs != 0 or step.weights != 0 or step.bias != 128 * 128 or
         !step.relu or step.alpha != 1 or p.param_len != 128 * 129) return false;
+    const residual = p.kernel_count == 2;
+    if (residual) {
+        if (p.steps.len < 2 or !options.residual128 or p.tensors[step.result].output_offset != null) return false;
+        const add = p.steps[1];
+        if (add.kind != .add or add.relu or add.alpha != 1 or add.bias != null or
+            p.tensors[add.result].output_offset != 0) return false;
+        if (!(add.lhs == step.result and add.rhs == 0) and
+            !(add.lhs == 0 and add.rhs == step.result)) return false;
+    }
     d.select(p, 0);
     if (d.k != 128 or d.n != 128 or d.m > 64) return false;
 
@@ -45,7 +70,7 @@ fn prepareDense128(model: anytype, options: Options, d: *Diagnostic) !bool {
     // Decide before packing. Other driver errors must reach the caller.
     const api = model.api;
     var module: Handle = null;
-    const rc = api.cuModuleLoadData(&module, @embedFile("cuda/dense128.ptx"));
+    const rc = api.cuModuleLoadData(&module, if (residual) &residual128_ptx else dense128_ptx);
     switch (rc) {
         abi.CUDA_ERROR_NO_BINARY_FOR_GPU,
         abi.CUDA_ERROR_JIT_COMPILER_NOT_FOUND,
@@ -173,6 +198,10 @@ pub fn Prepared(comptime Plan: type) type {
 
         pub fn usesDense128(self: *const Self) bool {
             return capacity != 0 and self.products[0].dense128_fn != null;
+        }
+
+        pub fn usesResidual128(self: *const Self) bool {
+            return self.usesDense128() and self.plan.kernel_count == 2;
         }
 
         /// Keep a distinct diagnostic alive for each concurrent request.

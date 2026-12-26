@@ -1,5 +1,6 @@
 // Fused FP32 ReLU(XW + b) for K=N=128. Each row has eight blocks of 128
 // threads. One warp computes four columns. Eight lanes share each dot.
+// cuda.zig enables lines marked with a plus for ReLU(XW + b) + X.
 .version 8.0
 .target sm_75
 .address_size 64
@@ -7,8 +8,8 @@
 .visible .entry dense128(.param .u64 input, .param .u64 weights, .param .u64 output)
 {
     .reg .u32 %block, %row, %thread, %index, %warp, %part, %col;
-    .reg .u64 %in, %w, %out, %bias, %rowBytes, %colBytes, %offset;
-    .reg .f32 %x<16>, %v<16>, %acc, %b, %peer;
+    .reg .u64 %in, %w, %out, %bias, %rowBytes, %colBytes, %offset, %shortcut;
+    .reg .f32 %x<16>, %v<16>, %acc, %b, %peer, %residual;
     .reg .pred %skip;
     ld.param.u64 %in, [input];
     ld.param.u64 %w, [weights];
@@ -31,6 +32,9 @@
     add.u64 %out, %out, %rowBytes;
     add.u64 %out, %out, %colBytes;
     add.u64 %in, %in, %rowBytes;
+    // Read X[row,col] before the dot to overlap its load with the products.
+//+ add.u64 %shortcut, %in, %colBytes;
+//+ ld.global.f32 %residual, [%shortcut];
     mul.wide.u32 %offset, %part, 16;
     add.u64 %in, %in, %offset;
     mul.wide.u32 %offset, %index, 16;
@@ -76,6 +80,7 @@
     @%skip ret;
     add.rn.f32 %acc, %acc, %b;
     max.f32 %acc, %acc, 0f00000000;
+//+ add.rn.f32 %acc, %acc, %residual;
     st.global.f32 [%out], %acc;
     ret;
 }
