@@ -1,0 +1,76 @@
+{
+  "checkout_revision": "80ea8bd7edb70a70ca5cc960decc952366fef646",
+  "worker_sha256": "d342fd5e71f55982adb93f709d81c23c1f1865c9196cea0c8b2978b6ad43e247",
+  "simulated": false,
+  "workers": [
+    {
+      "exit_code": 76,
+      "process_ns": 258822300,
+      "event": {
+        "backend": "cuda",
+        "selection": "destroy_context",
+        "setup_ns": 205434700,
+        "request_ns": 187900,
+        "verified": true,
+        "device_bytes": 100,
+        "failure": "CudaRuntimeFailure",
+        "diagnostic": {
+          "device": 0,
+          "step": null,
+          "operation": "cudaDeviceSynchronize",
+          "m": 0,
+          "k": 0,
+          "n": 0,
+          "source": "runtime",
+          "status": 201
+        },
+        "fault_ns": 17273200,
+        "failed_request_isolated": true,
+        "private_context": {
+          "stream_owner_verified": true,
+          "drained": true,
+          "destroy_status": 0,
+          "driver_sync_status": 709
+        }
+      }
+    },
+    {
+      "exit_code": 0,
+      "process_ns": 5650700,
+      "event": {
+        "backend": "cpu",
+        "selection": "cuda_disabled",
+        "setup_ns": 0,
+        "request_ns": 100,
+        "verified": true,
+        "device_bytes": 0,
+        "failure": null,
+        "diagnostic": null,
+        "fault_ns": null,
+        "failed_request_isolated": false,
+        "private_context": null
+      }
+    },
+    {
+      "exit_code": 0,
+      "process_ns": 253809000,
+      "event": {
+        "backend": "cuda",
+        "selection": "explicit_cuda",
+        "setup_ns": 202718800,
+        "request_ns": 182800,
+        "verified": true,
+        "device_bytes": 100,
+        "failure": null,
+        "diagnostic": null,
+        "fault_ns": null,
+        "failed_request_isolated": false,
+        "private_context": null
+      }
+    }
+  ],
+  "process_restarts": 2,
+  "fallbacks": 1,
+  "destroyed_contexts": 1,
+  "injected_failures": 0
+}

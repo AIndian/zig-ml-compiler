@@ -2,6 +2,8 @@
 
 December 26, 2026 · [Measured source](https://github.com/AIndian/zig-ml-compiler/tree/6073238) · [Previous build](RESIDENT.md) · [Qualification procedure](../docs/QUALIFICATION.md#performance-qualification)
 
+**Follow-up** · [Worker p95 and pooled p99](TAIL99.md) evaluates a larger workspace and up to four consecutive helper submissions.
+
 **All six runs met both targets under normal scheduling.** Batch 256 at width 2048 had a resident GPU p95 of **52.5–55.0 µs** in every five-process run. Each run passed at least 72 of 75 automatic dispatch trials. All 15 shape medians and both throughput checks passed every time.
 
 The [stricter check](resident_tails.py) requires every run to have a wall p95 **below** 69.08 µs and pass the standard performance checks independently. Replaying the previous six matrices gave 2/6 below the limit. The same check passed 6/6 on this build.
