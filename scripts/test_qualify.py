@@ -120,19 +120,30 @@ class Matrix(unittest.TestCase):
         for workers in range(10):
             record = dict(local_calls=1020-workers, worker_calls=workers, switches=2, slow_starts=4)
             for burst in (False, True):
-                if 1 <= workers <= (8 if burst else 2):
+                if (4 <= workers <= 8 if burst else 1 <= workers <= 2):
                     qualify.validate_submission(record, 1020, burst=burst)
                 else:
                     with self.subTest(workers=workers, burst=burst), self.assertRaises(ValueError):
                         qualify.validate_submission(record, 1020, burst=burst)
 
-    def test_five_way_split_requires_adjacent_candidates_and_exact_workspaces(self):
+    def test_completed_short_bursts_require_slow_helper_starts(self):
+        # Three switches include two completed bursts and one pending.
+        for workers, minimum_slow in ((2, 8), (4, 8), (5, 7), (7, 7), (8, 6)):
+            record = dict(local_calls=1020-workers, worker_calls=workers, switches=3, slow_starts=minimum_slow)
+            qualify.validate_submission(record, 1020, burst=True)
+            with self.subTest(workers=workers), self.assertRaises(ValueError):
+                qualify.validate_submission(record | dict(slow_starts=minimum_slow-1), 1020, burst=True)
+
+    def test_five_way_split_requires_adjacent_candidates_and_workspace_bounds(self):
         row = fixture(16)
         t = dict(count=3, selected=2, median_ns=[109, 103, 100],
                  workspace_bytes=[256, 8 << 20, 10 << 20], split_k_index=1, split_k_five_index=2,
                  single_p95_ns=[0, 110, 105], window_p95_ns=[[0]*3, [110]*3, [105]*3])
         row.update(tune_latency=True, split_k_enabled=True, tail_tuning=True, tuning=t, workspace_bytes=10 << 20)
         qualify.validate_case(row, qualify.CASES[16], 0)
+        # The library can request padding above the four FP32 partials.
+        padded = t | dict(workspace_bytes=[256, (8 << 20)+256, 10 << 20])
+        qualify.validate_tuning(row | dict(tuning=padded), True)
         for bad in (dict(split_k_index=None), dict(split_k_index=0), dict(split_k_index=2),
                     dict(split_k_five_index=None), dict(split_k_five_index=1), dict(split_k_five_index=2.0),
                     dict(workspace_bytes=[256, (8 << 20)-1, 10 << 20]),

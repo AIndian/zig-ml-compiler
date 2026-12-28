@@ -68,6 +68,13 @@ def validate_submission(record, expected, burst=False):
     require(record["local_calls"] + workers == expected and switches - 1 <= workers <= maximum * switches
             and 2 * switches <= record["local_calls"] and 2 * switches <= record["slow_starts"] <= expected,
             "inconsistent submission totals")
+    if burst and switches > 1:
+        # All but the final sequence must have finished. Only a slow
+        # helper start can shorten a completed sequence by up to three.
+        completed = switches - 1
+        early = min(completed, record["slow_starts"] - 2 * switches)
+        require(workers >= maximum * completed - (maximum - 1) * early,
+                "incomplete submission bursts")
 
 
 def validate_tuning(row, latency):
@@ -97,7 +104,7 @@ def validate_tuning(row, latency):
         require(latency and row.get("split_k_enabled") is True and type(split) is int
                 and split == (five if five is not None else count) - 1 and split > 0
                 and row.get("case") == dict(kind="sweep", m=256, k=2048, n=2048)
-                and workspace[split] == 8 << 20, "invalid split-K candidate")
+                and workspace[split] >= 8 << 20, "invalid split-K candidate")
     tails = t.get("single_p95_ns", [])[:count]
     if latency:
         finalists = [i for i in range(count) if times[i]*100 <= times[best]*105]
