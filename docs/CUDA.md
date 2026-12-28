@@ -22,7 +22,7 @@ zig build cuda-run -Dcuda=true
 zig build cuda-bench -Dcuda=true -Doptimize=fast
 ```
 
-The CPU-only build runs 36 tests, including ONNX and C interface checks. `cuda-check` compiles the GPU programs and tests without running them, so ordinary CI hosts need no toolkit or GPU. Each `test -Dcuda=true` command runs 78 tests. The importer and C interface also execute GPU checks in this configuration. The dedicated CUDA suite accounts for 42 of the tests. Use `cuda-test` for just those tests. To run NVIDIA's device memory checker, make `compute-sanitizer` available on your path, then run the following commands. On Windows the installed executable ends in `.exe`.
+The CPU-only build runs 36 tests, including ONNX and C interface checks. `cuda-check` compiles the GPU programs and tests without running them, so ordinary CI hosts need no toolkit or GPU. Each `test -Dcuda=true` command runs 80 tests. The importer and C interface also execute GPU checks in this configuration. The dedicated CUDA suite accounts for 44 of the tests. Use `cuda-test` for just those tests. To run NVIDIA's device memory checker, make `compute-sanitizer` available on your path, then run the following commands. On Windows the installed executable ends in `.exe`.
 
 ```sh
 zig build cuda-test-bin -Dcuda=true
@@ -43,11 +43,11 @@ When the library cannot prepare the fused operation, Zig requests a plain produc
 
 ### Small 128-wide dense layers
 
-By default, [preparation](../src/cuda.zig) selects a [specialized kernel](../src/cuda/dense128.ptx) for one FP32 product with 1–64 input rows, 128 input features and 128 output columns. It requires unit scale, fused bias and ReLU, and no exported copy of the input. Tuning, FP16, unfused operations, other shapes and more complex graphs retain the library path. Use `.{ .dense128 = false }` in `cuda.prepare` or `Auto.init` to compare against cuBLASLt.
+By default, [preparation](../src/cuda.zig) selects a [specialized kernel](../src/cuda/dense128.ptx) for one FP32 product with 1–256 input rows, 128 input features and 128 output columns. It requires unit scale, fused bias and ReLU, and no exported copy of the input. Tuning, FP16, unfused operations, other shapes and more complex graphs retain the library path. Use `.{ .dense128 = false }` in `cuda.prepare` or `Auto.init` to compare against cuBLASLt.
 
 Preparation reorders a temporary copy of the weights and leaves the bias at its original offset. This costs 66,048 temporary host bytes, released after upload. Device storage remains 66,048 bytes for weights and bias, with zero product workspace. Input and output remain row-major. Each **warp**, a group of 32 CUDA threads, computes four output columns for one row. Eight threads share each dot product. Each thread reads four vectors of four values and uses FP32 fused multiply-add. Three exchanges between threads sum the eight partial results before the kernel adds bias and applies ReLU.
 
-For a residual block the kernel can compute `ReLU(XW + b) + X` in the same launch. It reads the original input before accumulating the product, then adds the shortcut after ReLU. Both operand orders of the final add work. Only the sum may be exported. A second activation or a request to return the intermediate needs the general path. The fused request skips `4 × rows × 128` bytes of scratch storage. `Auto` still checks its device budget using the full plan scratch size so that fallback fits. Use `.{ .residual128 = false }` to disable only residual fusion in explicit or automatic preparation.
+For a residual block with up to 64 rows the kernel can compute `ReLU(XW + b) + X` in the same launch. It reads the original input before accumulating the product, then adds the shortcut after ReLU. Both operand orders of the final add work. Only the sum may be exported. A second activation or a request to return the intermediate needs the general path. The fused request skips `4 × rows × 128` bytes of scratch storage. `Auto` still checks its device budget using the full plan scratch size so that fallback fits. Use `.{ .residual128 = false }` to disable only residual fusion in explicit or automatic preparation.
 
 This summation order can change rounding. The [integration tests](../tests/dense128.zig) compare every output against a double-precision reference with absolute tolerance `1e-5` plus relative tolerance `1e-4` on bounded inputs. Check accuracy on your model, especially for cancellation. Neither execution path changes the public input or parameter format.
 
@@ -127,6 +127,25 @@ try request.runSync(&next_x, &next_y);
 ```
 
 The replay setting applies to `run`, `runSync`, `enqueue` and `enqueueHost`. The first and last timing events still surround each timed group. `runSync` uses a stream wait and invalidates old event times. `enqueueDevice` always dispatches directly at the caller's device addresses. An ordinary request without `enableReplay` keeps its original behavior.
+
+### Mapped output for small host calls
+
+For small packed FP32 results, the kernel can write directly to a page-locked result buffer in host memory. The CPU then copies the completed result to the caller. The request owns this buffer. The input still travels to the GPU so the same data can be reused across warps. See the [width-128 comparison](../benchmarks/NARROW.md).
+
+```zig
+// Once per request, for a packed model with at most 2 KiB of output.
+try request.enableReplay();
+try request.enableMappedOutput(2048);
+
+// For each prediction, with ordinary caller-owned slices.
+try request.runMapped(input, output);
+const gpu_ns = try request.elapsedNs();
+std.debug.print("CUDA event interval {d} ns\n", .{gpu_ns});
+```
+
+`enableMappedOutput(byte_limit)` checks the packed kernel and output size before pinning memory. It uses [CUDA host mapping](https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__MEMORY.html) and obtains the GPU address explicitly. A separate graph captures that address. Repeated setup reuses it. If mapping is unavailable, applications can use the original `run` path. On teardown, the request drains its stream and destroys the graph before freeing the buffer.
+
+`runMapped` records the start event, uploads the current input, launches the graph and waits for its final event before copying to the caller. Wall time includes the CPU copy. Event time excludes it. Keep request-owned buffers private. The uploaded input remains available to `enqueue`. Because this call writes to host memory, `download` returns `OutputNotReady` until a new inference writes the device output. A failed wait leaves the caller’s output untouched and the request must be discarded.
 
 ### Adaptive resident submission
 

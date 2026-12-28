@@ -1,6 +1,6 @@
 # Qualifying a Zig ML build
 
-A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [latest report](../benchmarks/TAIL99.md) checks individual worker p95 and pooled p99. The [event submission report](../benchmarks/EVENTS.md) compares 256 × 2048 resident latency with the [split-K measurements](../benchmarks/RESIDENT.md). The [earlier matrix](../benchmarks/MATRIX.md) describes the diagnostic runs. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
+A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [width-128 report](../benchmarks/NARROW.md) measures mapped host output and packed resident execution. The [previous report](../benchmarks/TAIL99.md) checks individual worker p95 and pooled p99. The [event submission report](../benchmarks/EVENTS.md) compares 256 × 2048 resident latency with the [split-K measurements](../benchmarks/RESIDENT.md). The [earlier matrix](../benchmarks/MATRIX.md) describes the diagnostic runs. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
 
 ## Tested configurations
 
@@ -75,7 +75,7 @@ Before each group, the worker fills output buffers with NaNs to catch partial wr
 
 Start with `zig build qualify -Dcuda=true -Doptimize=fast -- 0 --smoke` to check the device and all 22 cases. This short run uses two warmups and 50 calls per mode. The evidence collector rejects smoke data.
 
-Use a clean checkout, an idle machine with `nvidia-smi` available and a fresh file for each run. Collect three standard matrices in sequence and verify them together. See the [worker latency report](../benchmarks/TAIL99.md) for the measured results.
+Use a clean checkout, an idle machine with `nvidia-smi` available and a fresh file for each run. Collect three standard matrices in sequence and verify them together. See the [width-128 report](../benchmarks/NARROW.md) for the measured results.
 
 ```sh
 python -B benchmarks/qualify.py matrix-1.json --processes 5
@@ -88,7 +88,9 @@ The [collector](../benchmarks/qualify.py) verifies the complete workload and sam
 
 Explicit GPU warm timings now use [request replay](CUDA.md#replaying-a-request). The first host prediction remains uncaptured. The worker records `replay_prepare_ns` separately and verifies each prediction block after enabling replay. The explicit host path still uses caller buffers. The direct cuBLASLt control still bypasses the graph. Capture costs, first requests and sustained latency should be compared separately.
 
-The `dense128` field records the actual [packed kernel](CUDA.md#small-128-wide-dense-layers) choice in each row. It must agree with the automatic GPU candidate, and all workers and matrices in the series must agree on use of the kernel for eligible cases. The current sweep has four eligible batches at width 128. The `residual128` flag identifies packed execution on the 16 × 128 residual and must be false everywhere else. Historical data without the field remains readable.
+The `dense128` field records the actual [packed kernel](CUDA.md#small-128-wide-dense-layers) choice in each row. It must agree with the automatic GPU candidate, and all workers and matrices in the series must agree on use of the kernel for eligible cases. The current sweep has five eligible batches at width 128. The `residual128` flag identifies packed execution on the 16 × 128 residual and must be false everywhere else. Historical data without the field remains readable.
+
+With `width128` in the metadata, the packed dense kernel extends through batch 256. Older records keep the batch-64 ceiling. The `mapped_output_bytes` field counts pinned output bytes for the [mapped host path](CUDA.md#mapped-output-for-small-host-calls). Only packed width-128 batches 1 and 4 use it in the sweep, with 512 and 2,048 bytes respectively. It is zero elsewhere. Setup counts toward `replay_prepare_ns`. Each measured host call includes the upload, kernel, completion wait and CPU copy. The automatic selector still measures its own direct and staged routes.
 
 For packed models, `queued_replay` records [queued submission](CUDA.md#queuing-repeated-resident-calls). All 50 resident API calls per queued sample still execute, with the same input, output, timing boundary and completion wait. The first launch is immediate. Six graph launches each issue eight kernels, then one final launch handles the remainder. This changes host submission costs. Historical matrices used one host launch per call. Single-call measurements and automatic host calibration do not combine launches.
 
@@ -138,6 +140,14 @@ For the stronger worker check, `--require-workers` includes that matrix check an
 ```sh
 python -B benchmarks/resident_tails.py matrix-1.json matrix-2.json matrix-3.json --confirm matrix-4.json matrix-5.json matrix-6.json --require-workers --max-pooled-p99-ns 247200
 ```
+
+For the two width-128 regressions, [width_tails.py](../benchmarks/width_tails.py) uses the pre-regression [event confirmation](../benchmarks/EVENTS.md). The reference medians across three runs were 23.6 µs for the 4 × 128 host median and 42.8 µs for the 256 × 128 resident p95. The same 5% and 10% allowances as `compare_tails.py` give limits of **24.78 µs** and **47.08 µs**. Equality passes. These absolute numbers are specific to the reference system.
+
+```sh
+python -B benchmarks/width_tails.py matrix-1.json matrix-2.json matrix-3.json --confirm matrix-4.json matrix-5.json matrix-6.json --enforce
+```
+
+Each statistic pools five workers within a matrix. `--enforce` requires the release checks in every matrix and rejects a target above its limit in all three runs of either series. Replace it with `--require-all` to require both limits in every matrix. Omitting both flags prints the results without enforcing thresholds. A performance miss returns 1 when enforced. Malformed evidence returns 2.
 
 ### Paired dispatch checks
 
@@ -193,7 +203,14 @@ Use `--tails` to compare the original single handoff and 8 MiB search with the b
 python -B benchmarks/replay_pairs.py --tails tails.jsonl
 ```
 
-To isolate host submission overhead, compare 50 separate graph launches with the same 50 kernel executions using the queue. The five cases cover all packed workloads in the matrix.
+Use `--width128` for 20 alternating pairs per case. Batches 1 and 4 share the same packed model and compare ordinary transfers against mapped output. The 256-row resident case compares the original fused cuBLASLt product against the packed kernel. Both sides use replay, single calls and the same two event records. The verifier checks actual kernel choice and mapped bytes, then reports wall and event medians, p95 and p99. Pass more JSONL files to combine complete processes.
+
+```sh
+./zig-out/bin/replay-pairs --width128 > narrow.jsonl
+python -B benchmarks/replay_pairs.py --width128 narrow.jsonl
+```
+
+To isolate host submission overhead, compare 50 separate graph launches with the same 50 kernel executions using the queue. The five cases cover batches 1, 4, 16 and 64 and the residual block.
 
 ```sh
 ./zig-out/bin/replay-pairs --queue > queue.jsonl

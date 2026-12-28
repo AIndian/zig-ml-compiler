@@ -3,17 +3,18 @@
 A Zig compiler for dense neural networks on CPUs and NVIDIA GPUs. The v1.0
 development build tests 22 workloads, exercises private CUDA context loss,
 and verifies signed packages during rollback. On a Ryzen 7 9800X3D and
-RTX 5090, [six consecutive runs](benchmarks/TAIL99.md) passed **73 to 75
-of 75** automatic dispatch trials under normal scheduling. All six passed
-both GPU throughput targets and all 15 shape checks.
+RTX 5090, [five consecutive runs](benchmarks/NARROW.md) passed **72 to 74
+of 75** automatic dispatch trials under normal scheduling after an initial
+69/75. All six passed both GPU throughput targets and all 15 shape checks.
 
-With [five FP32 partitions](docs/CUDA.md#split-k-for-wide-products) and
-[bounded helper submissions](docs/CUDA.md#adaptive-resident-submission),
-**30 of 30 workers** kept 256 × 2048 resident GPU p95 below 69.08 µs.
-Across 30,000 calls, p95 fell from 53.6 to 48.0 µs and p99 from 247.2 to
-151.7 µs. The separate paired test showed a smaller p99 change of 0.8%.
-**Production release is on hold.** Two other latency regressions remain
-in the confirmation runs and the [full-day run](benchmarks/V10.md#full-day-stress-test)
+In the three confirmation runs, [mapped host output](docs/CUDA.md#mapped-output-for-small-host-calls)
+reduced the 4 × 128 host median from 26.0 to **16.5 µs**. The
+[packed FP32 kernel](docs/CUDA.md#small-128-wide-dense-layers) reduced
+256 × 128 resident GPU p95 from 55.1 to **37.7 µs**. Both met their
+original limits in every confirmation run.
+
+**Production release is on hold.** Automatic dispatch p95 regressed at
+1 × 512 and 64 × 128. The [full-day run](benchmarks/V10.md#full-day-stress-test)
 covered an earlier build.
 
 The compiler imports fixed-shape ONNX models and exposes a versioned C interface.
@@ -34,6 +35,7 @@ Both paths use the same shape checks, fusion rules and memory planner.
 - [Packaging and rollback](docs/PACKAGING.md) explains archive creation, signing, verification and restoring an earlier build.
 - [GPU p95 and normal scheduling](benchmarks/POOLED_P95.md) covers residual fusion, latency tuning, queued replay and all nine new CPU and GPU runs.
 - [Resident GPU latency](benchmarks/RESIDENT.md) reports the 256 × 2048 split-K experiment, six qualification runs and the remaining release risks.
+- [Width-128 host and resident latency](benchmarks/NARROW.md) reports mapped output, packed replay, paired results and all six qualification runs.
 - [Worker p95 and pooled p99](benchmarks/TAIL99.md) compares the two submission policies and lists each worker, dispatch miss and regression.
 - [CUDA event submission](benchmarks/EVENTS.md) covers the helper thread, paired measurements and six runs against the strict 69.08 µs target.
 - [Width-128 benchmarks](benchmarks/WIDTH128.md) compare the packed kernel with cuBLASLt and report the three consecutive qualification runs.

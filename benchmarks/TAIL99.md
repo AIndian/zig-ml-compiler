@@ -2,6 +2,8 @@
 
 December 27, 2026 · [Measured Zig source](https://github.com/AIndian/zig-ml-compiler/tree/80ea8bd) · [Previous measurements](EVENTS.md) · [Qualification procedure](../docs/QUALIFICATION.md#performance-qualification)
 
+**Follow-up** · [Width-128 GPU latency](NARROW.md) checks the two confirmation regressions against the original limits.
+
 **All 30 workers kept 256 × 2048 resident GPU p95 below 69.08 µs.** The slowest worker reached 68.3 µs, leaving 0.78 µs of margin. Across 30,000 calls, p95 fell 10.4% and p99 fell 38.6%. All six runs met the 70/75 dispatch requirement under normal scheduling. Two other workloads raised [regression flags](#regression-review) in the confirmation series. Production release remains on hold.
 
 | 256 × 2048 resident GPU unless specified | Previous six runs | New six runs |
