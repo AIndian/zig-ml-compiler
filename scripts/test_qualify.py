@@ -58,7 +58,7 @@ class Matrix(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected adaptive submission"):
             qualify.validate_case(fixture(18) | dict(submission=counters, submission_threads=1), qualify.CASES[18], 0)
 
-    def test_adaptive_submission_requires_consistent_records(self):
+    def adaptive_matrix(self):
         data, _ = self.matrix()
         meta = data["metadata"]
         meta.update(adaptive_submission=True, tune_latency=True, replay=True)
@@ -74,6 +74,11 @@ class Matrix(unittest.TestCase):
                     row["tuning"]["single_p95_ns"] = [0, 8]
                 elif c["kind"] != "large":
                     row["tuning"] = None
+        return data
+
+    def test_adaptive_submission_requires_consistent_records(self):
+        data = self.adaptive_matrix()
+        meta = data["metadata"]
         with redirect_stdout(StringIO()):
             self.assertTrue(qualify.summarize(data, release=True))
         for change in (dict(adaptive_submission=1), dict(adaptive_submission=False), dict(replay=False)):
@@ -86,6 +91,66 @@ class Matrix(unittest.TestCase):
         del data["runs"][0]["rows"][0]["submission"]
         with self.assertRaisesRegex(ValueError, "inconsistent submission"):
             qualify.summarize(data)
+
+    def test_tail_tuning_requires_matching_metadata_and_rows(self):
+        data = self.adaptive_matrix()
+        meta = data["metadata"]
+        meta.update(tail_tuning=True, split_k=True, latency_windows=3)
+        for run in data["runs"]:
+            for row in run["rows"]:
+                row["tail_tuning"] = row["split_k_enabled"] = row["tune_latency"]
+                if row["tail_tuning"]:
+                    row["submission"].update(local_calls=1016, worker_calls=4, switches=1, slow_starts=2)
+                    row["tuning"].update(split_k_index=None, split_k_five_index=None,
+                                         window_p95_ns=[[0, 0, 0], [8, 9, 7]])
+        with redirect_stdout(StringIO()):
+            self.assertTrue(qualify.summarize(data, release=True))
+        for key, value in (("tail_tuning", 1), ("tail_tuning", False), ("adaptive_submission", False)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                qualify.summarize(data | dict(metadata=meta | {key: value}))
+        for idx, value in ((16, False), (17, 1), (18, True), (0, 0)):
+            row = data["runs"][0]["rows"][idx]
+            with self.subTest(idx=idx), self.assertRaisesRegex(ValueError, "tail tuning policy"):
+                qualify.validate_case(row | dict(tail_tuning=value), qualify.CASES[idx], 0)
+        del data["runs"][0]["rows"][0]["tail_tuning"]
+        with self.assertRaisesRegex(ValueError, "inconsistent tail tuning"):
+            qualify.summarize(data)
+
+    def test_burst_handoffs_are_bounded_and_preserve_legacy_limit(self):
+        for workers in range(10):
+            record = dict(local_calls=1020-workers, worker_calls=workers, switches=2, slow_starts=4)
+            for burst in (False, True):
+                if 1 <= workers <= (8 if burst else 2):
+                    qualify.validate_submission(record, 1020, burst=burst)
+                else:
+                    with self.subTest(workers=workers, burst=burst), self.assertRaises(ValueError):
+                        qualify.validate_submission(record, 1020, burst=burst)
+
+    def test_five_way_split_requires_adjacent_candidates_and_exact_workspaces(self):
+        row = fixture(16)
+        t = dict(count=3, selected=2, median_ns=[109, 103, 100],
+                 workspace_bytes=[256, 8 << 20, 10 << 20], split_k_index=1, split_k_five_index=2,
+                 single_p95_ns=[0, 110, 105], window_p95_ns=[[0]*3, [110]*3, [105]*3])
+        row.update(tune_latency=True, split_k_enabled=True, tail_tuning=True, tuning=t, workspace_bytes=10 << 20)
+        qualify.validate_case(row, qualify.CASES[16], 0)
+        for bad in (dict(split_k_index=None), dict(split_k_index=0), dict(split_k_index=2),
+                    dict(split_k_five_index=None), dict(split_k_five_index=1), dict(split_k_five_index=2.0),
+                    dict(workspace_bytes=[256, (8 << 20)-1, 10 << 20]),
+                    dict(workspace_bytes=[256, 8 << 20, (10 << 20)-1]),
+                    dict(workspace_bytes=[(10 << 20)+1, 8 << 20, 10 << 20])):
+            patched = t | bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                qualify.validate_tuning(row | dict(tuning=patched, workspace_bytes=patched["workspace_bytes"][2]), True)
+        with self.assertRaisesRegex(ValueError, "split-K"):
+            qualify.validate_tuning(row | dict(case=fixture(17)["case"]), True)
+        with self.assertRaises(ValueError):
+            qualify.validate_tuning(row | dict(tail_tuning=False), True)
+        t.update(split_k_index=2, split_k_five_index=None, workspace_bytes=[256, 0, 8 << 20])
+        row["workspace_bytes"] = 8 << 20
+        qualify.validate_tuning(row, True)
+        del t["split_k_five_index"]
+        with self.assertRaisesRegex(ValueError, "tail tuning evidence"):
+            qualify.validate_tuning(row, True)
 
     def test_split_k_candidate_requires_real_workspace_and_latency_evidence(self):
         row = fixture(16)

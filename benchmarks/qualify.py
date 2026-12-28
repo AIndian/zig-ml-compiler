@@ -55,16 +55,17 @@ def latency_case(case):
     return kind in ("large", "sweep") and 2**29 <= m*k*n < 2**32
 
 
-def validate_submission(record, expected):
+def validate_submission(record, expected, burst=False):
     if not expected:
         require(record is None, "unexpected adaptive submission")
         return
     fields = {"local_calls", "worker_calls", "switches", "slow_starts"}
     require(isinstance(record, dict) and record.keys() == fields
             and all(type(n) is int and n >= 0 for n in record.values()), "invalid submission counters")
-    # Two slow local starts arm exactly one handoff. The last may be pending.
+    # Two slow local starts arm a handoff. The last may still be pending.
     switches, workers = record["switches"], record["worker_calls"]
-    require(record["local_calls"] + workers == expected and workers <= switches <= workers + 1
+    maximum = 4 if burst else 1
+    require(record["local_calls"] + workers == expected and switches - 1 <= workers <= maximum * switches
             and 2 * switches <= record["local_calls"] and 2 * switches <= record["slow_starts"] <= expected,
             "inconsistent submission totals")
 
@@ -72,21 +73,29 @@ def validate_submission(record, expected):
 def validate_tuning(row, latency):
     t = row["tuning"]
     require(isinstance(t, dict), "missing cuBLASLt tuning")
+    tail = row.get("tail_tuning", False)
+    require(type(tail) is bool and (not tail or (latency and row.get("split_k_enabled") is True
+            and "split_k_five_index" in t)), "missing tail tuning evidence")
+    limit = (10 if tail else 8) << 20
     count, selected = t["count"], t["selected"]
     times = t["median_ns"][:count]
     workspace = t["workspace_bytes"][:count]
     require(type(count) is int and 1 <= len(times) == count == len(workspace) <= 4
             and all(type(ns) is int and ns > 0 for ns in times)
-            and all(type(b) is int and 0 <= b <= 8 << 20 for b in workspace)
+            and all(type(b) is int and 0 <= b <= limit for b in workspace)
             and type(selected) is int and 0 <= selected < count
             and workspace[selected] == row["workspace_bytes"], "invalid cuBLASLt selection")
     best = times.index(min(times))
     split = t.get("split_k_index")
+    five = t.get("split_k_five_index")
     if row.get("split_k_enabled"):
         require(latency and "split_k_index" in t and "window_p95_ns" in t, "missing split-K evidence")
+    if five is not None:
+        require(tail and type(five) is int and five == count - 1 and split is not None
+                and workspace[five] == 10 << 20, "invalid five-way split-K candidate")
     if split is not None:
         require(latency and row.get("split_k_enabled") is True and type(split) is int
-                and split == count - 1 and split > 0
+                and split == (five if five is not None else count) - 1 and split > 0
                 and row.get("case") == dict(kind="sweep", m=256, k=2048, n=2048)
                 and workspace[split] == 8 << 20, "invalid split-K candidate")
     tails = t.get("single_p95_ns", [])[:count]
@@ -134,12 +143,15 @@ def validate_case(row, case, rep, balanced=False):
     schedule = execution_order(order, balanced and kind == "sweep")
     require(row.get("mode_order", None if balanced else order) == schedule,
             "missing or incorrect timing block order")
+    if "tail_tuning" in row:
+        require(row["tail_tuning"] is latency_case(case) and row.get("tune_latency") is row["tail_tuning"],
+                "invalid tail tuning policy")
     if "submission" in row or "submission_threads" in row:
         # Only single resident calls use the helper. Each balanced block warms up separately.
         expected = 1000 + row["warmups"] * schedule.count("resident") if latency_case(case) else 0
         require("submission" in row and type(row.get("submission_threads")) is int
                 and row["submission_threads"] == (2 if expected else 1), "incorrect submission threads")
-        validate_submission(row["submission"], expected)
+        validate_submission(row["submission"], expected, burst=row.get("tail_tuning", False))
     for result in row["results"]:
         mode = result["mode"]
         group = 50 if mode == "queued" or (mode == "cpu" and m <= 3 and k < 128) else 1
@@ -245,6 +257,7 @@ def collect(zig, repetitions, balanced=False):
     meta = dict(revision=output("git", "rev-parse", "HEAD"), os=platform.platform(), zig=output(zig, "version"),
                 processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced, replay=True,
                 tune_latency=True, latency_windows=3, queued_replay=True, split_k=True, adaptive_submission=True,
+                tail_tuning=True,
                 gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
@@ -338,6 +351,9 @@ def summarize(data, *, release=False):
     if "adaptive_submission" in meta:
         require(meta["adaptive_submission"] is True and replay and meta.get("tune_latency") is True,
                 "invalid adaptive submission metadata")
+    if "tail_tuning" in meta:
+        require(meta["tail_tuning"] is True and meta.get("split_k") is True
+                and meta.get("adaptive_submission") is True, "invalid tail tuning metadata")
     calls = 0
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
@@ -346,6 +362,7 @@ def summarize(data, *, release=False):
             require(("queued_replay" in row) == ("queued_replay" in meta), "inconsistent queued replay records")
             require(("split_k_enabled" in row) == ("split_k" in meta), "inconsistent split-K records")
             require(("submission" in row) == ("adaptive_submission" in meta), "inconsistent submission records")
+            require(("tail_tuning" in row) == ("tail_tuning" in meta), "inconsistent tail tuning records")
             require(("tune_latency" in row) == ("tune_latency" in meta)
                     and row.get("tune_latency", False) is (meta.get("tune_latency", False) and latency_case(case)),
                     "inconsistent latency tuning records")

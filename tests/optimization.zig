@@ -531,8 +531,9 @@ test "latency tuning probes split K within budget and replays correct FP32 resul
     var api = try cuda.Api.open();
     defer api.close();
     Probe.original = &api;
-    const Trial = enum { normal, disabled, tight_budget, missing_api, rejected };
-    for ([_]Trial{ .normal, .disabled, .tight_budget, .missing_api, .rejected }) |trial| {
+    const Trial = enum { normal, wider, below_wider, disabled, tight_budget, missing_api, rejected };
+    const five_bytes = 5 * Layer.output_len * @sizeOf(f32);
+    for ([_]Trial{ .normal, .wider, .below_wider, .disabled, .tight_budget, .missing_api, .rejected }) |trial| {
         var local = api;
         var options: cuda.Options = .{ .tune_latency = true };
         Probe.attempted = false;
@@ -540,6 +541,8 @@ test "latency tuning probes split K within budget and replays correct FP32 resul
         if (local.split_k) |*ext| ext.cublasLtMatmulAlgoConfigSetAttribute = Probe.configure;
         switch (trial) {
             .normal, .rejected => {},
+            .wider => options.workspace_limit = five_bytes,
+            .below_wider => options.workspace_limit = five_bytes - 1,
             .disabled => options.split_k = false,
             .tight_budget => options.workspace_limit = bytes - 1,
             .missing_api => local.split_k = null,
@@ -547,13 +550,18 @@ test "latency tuning probes split K within budget and replays correct FP32 resul
         var d: cuda.Diagnostic = .{};
         var model = try cuda.prepare(&local, Layer.plan, weights, options, &d);
         defer model.deinit();
-        try expect(Probe.attempted == (api.split_k != null and (trial == .normal or trial == .rejected)));
+        try expect(Probe.attempted == (local.split_k != null and options.split_k and options.workspace_limit >= bytes));
         const report = model.products[0].tuning;
         try expect(report.count > 0 and report.count <= 4 and report.selected < report.count);
         if (report.split_k_index) |i| {
-            try expect(trial == .normal and Probe.attempted);
-            try expect(i > 0 and i == report.count - 1);
+            try expect(trial != .rejected and Probe.attempted);
+            try expect(i > 0 and i + 1 == (report.split_k_five_index orelse report.count));
             try expect(report.workspace_bytes[i] == bytes and report.median_ns[i] > 0);
+        }
+        if (report.split_k_five_index) |i| {
+            try expect(trial == .wider and report.split_k_index != null);
+            try expect(i == report.count - 1 and report.workspace_bytes[i] == five_bytes);
+            try expect(report.median_ns[i] > 0);
         }
         for (report.workspace_bytes[0..report.count]) |size| try expect(size <= options.workspace_limit);
         try expect(model.workspace_bytes == report.workspace_bytes[report.selected]);

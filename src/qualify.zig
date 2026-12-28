@@ -133,7 +133,11 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
     // Spend the single-call tuning budget on compute-heavy latency cases.
     // The sustained 4096 product still optimizes grouped throughput.
     const latency = (s.kind == .large or s.kind == .sweep) and s.m * s.k * s.n >= 1 << 29 and s.m * s.k * s.n < 1 << 32;
-    var gpu = try cuda.prepare(api, Model.plan, params, .{ .tune = s.kind == .large, .tune_latency = latency }, &d);
+    var gpu = try cuda.prepare(api, Model.plan, params, .{
+        .tune = s.kind == .large,
+        .tune_latency = latency,
+        .workspace_limit = if (latency) 10 << 20 else 8 << 20,
+    }, &d);
     defer gpu.deinit();
     var req = try gpu.request(&d);
     defer req.deinit();
@@ -154,7 +158,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
     if (gpu.usesDense128()) try req.enableQueuedReplay();
     var resident: cuda.Resident(@TypeOf(req)) = .{};
     defer resident.deinit();
-    if (latency) try resident.init(&req, io);
+    if (latency) try resident.initBurst(&req, io);
     const replay_prepare_ns = elapsed(io, replay_start);
 
     const Auto = cuda.Auto(Model);
@@ -282,6 +286,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .explicit_device_bytes = device_bytes,
         .workspace_bytes = gpu.workspace_bytes,
         .tune_latency = latency,
+        .tail_tuning = latency,
         .split_k_enabled = latency and (cuda.Options{}).split_k,
         .tuning = if (s.kind == .large or latency) gpu.products[0].tuning else null,
         .calibration_ns = calibration_ns,

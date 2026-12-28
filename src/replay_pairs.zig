@@ -7,7 +7,7 @@ const ref = @import("bench_reference.zig");
 const clock = std.Io.Clock.awake;
 const alloc = std.heap.page_allocator;
 const Mode = enum { host, resident, queued, direct };
-const Comparison = enum { replay, dense128, residual128, latency, queue, split_k, submission };
+const Comparison = enum { replay, dense128, residual128, latency, queue, split_k, submission, tails };
 const pairs = 20;
 const warmups = 20;
 const calls = 1000;
@@ -29,23 +29,27 @@ fn measure(comptime s: qualification.Case, comptime modes: []const Mode, compari
     // The latency diagnostic keeps its original grouped or heuristic
     // baseline. The split-K comparison tunes latency on both requests and
     // allows only the candidate to consider the extra algorithm.
-    // Submission compares two requests on one latency-tuned model.
+    // Submission compares two requests on one latency-tuned model. Tails
+    // prepares independent models with the previous and new workspace caps.
     const submission = comparison == .submission;
+    const tails = comparison == .tails;
     const split_k = comparison == .split_k;
-    const latency = comparison == .latency or split_k;
+    const latency = comparison == .latency or split_k or tails;
     const compare_kernels = comparison == .dense128 or comparison == .residual128;
     var gpu = try cuda.prepare(api, Model.plan, params, .{
         .dense128 = comparison != .dense128,
         .residual128 = comparison != .residual128,
         .tune = s.kind == .large,
-        .tune_latency = split_k or submission,
-        .split_k = submission,
+        .tune_latency = split_k or submission or tails,
+        .split_k = submission or tails,
+        .workspace_limit = 8 << 20,
     }, &d);
     defer gpu.deinit();
     var alternate = if (compare_kernels or latency) try cuda.prepare(api, Model.plan, params, .{
         .tune = s.kind == .large,
         .tune_latency = latency,
-        .split_k = split_k,
+        .split_k = split_k or tails,
+        .workspace_limit = if (tails) 10 << 20 else 8 << 20,
     }, &d) else null;
     defer if (alternate) |*model| model.deinit();
     const second = if (alternate) |*model| model else &gpu;
@@ -92,10 +96,15 @@ fn measureBlocks(
     out: *std.Io.Writer,
 ) !void {
     const group = if (mode == .queued) 50 else 1;
-    const submission = mode == .resident and comparison == .submission;
-    var adaptive: cuda.Resident(@TypeOf(candidate.*)) = .{};
-    if (submission) try adaptive.init(candidate, io);
-    defer if (submission) adaptive.deinit();
+    const tails = mode == .resident and comparison == .tails;
+    const submission = tails or (mode == .resident and comparison == .submission);
+    const Runner = cuda.Resident(@TypeOf(candidate.*));
+    var original: Runner = .{};
+    if (tails) try original.init(baseline, io);
+    defer if (tails) original.deinit();
+    var updated: Runner = .{};
+    if (tails) try updated.initBurst(candidate, io) else if (submission) try updated.init(candidate, io);
+    defer if (submission) updated.deinit();
     var wall: [calls / group]u64 = undefined;
     var events: [wall.len]u64 = undefined;
     for (0..pairs) |pair| {
@@ -103,7 +112,8 @@ fn measureBlocks(
         const idle_ms: u32 = if (submission and pair % 4 < 2) 10 else 0;
         for (0..2) |position| {
             const is_candidate = (position + pair) % 2 == 1;
-            const use_adaptive = submission and is_candidate;
+            const use_adaptive = tails or (submission and is_candidate);
+            const adaptive = if (is_candidate) &updated else &original;
             const req = if (is_candidate) candidate else baseline;
             const model = req.model;
             const product = &model.products[0];
@@ -144,6 +154,7 @@ fn measureBlocks(
                 .comparison = comparison,
                 .idle_ms = idle_ms,
                 .submission = if (use_adaptive) adaptive.stats else null,
+                .tail_tuning = tails and is_candidate,
                 .dense128 = req.model.usesDense128(),
                 .residual128 = req.model.usesResidual128(),
                 .tune = s.kind == .large,
@@ -183,13 +194,15 @@ pub fn main(init: std.process.Init) !void {
         .split_k
     else if (args.len == 2 and std.mem.eql(u8, args[1], "--submission"))
         .submission
+    else if (args.len == 2 and std.mem.eql(u8, args[1], "--tails"))
+        .tails
     else
         return error.InvalidMode;
     var api = try cuda.Api.open();
     defer api.close();
     var buf: [8192]u8 = undefined;
     var out = std.Io.File.Writer.init(.stdout(), init.io, &buf);
-    if (comparison == .latency or comparison == .split_k or comparison == .submission) {
+    if (comparison == .latency or comparison == .split_k or comparison == .submission or comparison == .tails) {
         if (comparison == .latency)
             try measure(.{ .kind = .large, .m = 1024, .k = 1024, .n = 1024 }, &.{ .direct, .resident }, comparison, &api, init.io, &out.interface);
         try measure(.{ .kind = .sweep, .m = 256, .k = 2048, .n = 2048 }, &.{.resident}, comparison, &api, init.io, &out.interface);

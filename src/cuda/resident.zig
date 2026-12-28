@@ -27,11 +27,22 @@ pub fn Resident(comptime Request: type) type {
         returned: Io.Event = .unset,
         stop: bool = false,
         result: anyerror!bool = false,
-        remote: bool = false,
+        handoff_limit: u8 = 1,
+        remaining: u8 = 0,
         history: u8 = 0,
         stats: Stats = .{},
 
         pub fn init(self: *Self, req: *Request, io: Io) !void {
+            return self.initialize(req, io, 1);
+        }
+
+        /// During a burst, hand off up to four successive starts. Each
+        /// inference still has its own completion wait on the caller.
+        pub fn initBurst(self: *Self, req: *Request, io: Io) !void {
+            return self.initialize(req, io, 4);
+        }
+
+        fn initialize(self: *Self, req: *Request, io: Io, limit: u8) !void {
             if (self.thread != null) return error.AlreadyInitialized;
             if (!req.replay_enabled) return error.GraphNotCaptured;
             if (req.state == .recording) return error.RequestBusy;
@@ -41,7 +52,7 @@ pub fn Resident(comptime Request: type) type {
             d.operation = "cuStreamGetCtx";
             try d.driver(req.api.cuStreamGetCtx(req.stream, &context));
             if (context == null) return error.MissingStreamContext;
-            self.* = .{ .io = io, .req = req };
+            self.* = .{ .io = io, .req = req, .handoff_limit = limit };
             self.thread = try std.Thread.spawn(.{}, serve, .{ self, context });
             self.returned.waitUncancelable(io);
             self.returned.reset();
@@ -77,7 +88,25 @@ pub fn Resident(comptime Request: type) type {
                 self.start.reset();
                 if (self.stop) return;
                 self.result = self.submit();
+                // Inspect the request state only while we own it. Once the
+                // caller wakes it can finish and update the remaining count.
+                const again = self.remaining > 1 and !(self.result catch true);
                 self.returned.set(self.io);
+                if (again) self.awaitNextStart();
+            }
+        }
+
+        // A second wakeup can cost as much as the original stall. Stay
+        // responsive for one short GPU execution, then park on the event.
+        // Both bounds also apply if the caller pauses or its clock stalls.
+        fn awaitNextStart(self: *Self) void {
+            const start = clock.now(self.io);
+            for (0..160) |_| {
+                for (0..64) |_| {
+                    if (self.start.isSet()) return;
+                    std.atomic.spinLoopHint();
+                }
+                if (start.durationTo(clock.now(self.io)).toNanoseconds() >= 100_000) return;
             }
         }
 
@@ -94,7 +123,7 @@ pub fn Resident(comptime Request: type) type {
         /// returns errors to the caller without retrying a partial launch.
         pub fn run(self: *Self) !void {
             if (self.thread == null) return error.NotInitialized;
-            const handed_off = self.remote;
+            const handed_off = self.remaining != 0;
             const slow = if (handed_off) blk: {
                 // Only the receiving thread resets each signal. The caller
                 // cannot touch the request again until the worker replies.
@@ -108,17 +137,16 @@ pub fn Resident(comptime Request: type) type {
             try self.req.finish();
             if (handed_off) self.stats.worker_calls += 1 else self.stats.local_calls += 1;
             self.stats.slow_starts += @intFromBool(slow);
-            // After two delayed starts in eight local calls, hand off just
-            // the next launch. Never turn a transient stall into a permanent
-            // cross-thread dependency on the hot path.
+            // Return to local submission immediately if the helper stalls.
             if (handed_off) {
-                self.remote = false;
+                self.remaining = if (slow) 0 else self.remaining - 1;
                 return;
             }
+            // Two delayed starts in eight local calls arm a bounded handoff.
             self.history = (self.history << 1) | @as(u8, @intFromBool(slow));
             if (@popCount(self.history) >= 2) {
                 self.history = 0;
-                self.remote = true;
+                self.remaining = self.handoff_limit;
                 self.stats.switches += 1;
             }
         }

@@ -21,6 +21,8 @@ pub const Report = struct {
     window_p95_ns: [max_candidates][windows]u64 = @splat(@splat(0)),
     /// Offered candidate, even if it lost. The selected index is independent.
     split_k_index: ?usize = null,
+    /// A wider reduction, only when the four-part option also passed.
+    split_k_five_index: ?usize = null,
     selected: usize = 0,
 };
 
@@ -30,13 +32,14 @@ fn supported(d: *ctx.Diagnostic, status: c_int) !bool {
     return true;
 }
 
-// For a long contraction with relatively few output tiles, four independent
+// For a long contraction with relatively few output tiles, independent
 // partial products expose more parallelism. Keep the descriptor's FP32
 // compute type, bias and activation. cuBLASLt reduces before the epilogue.
-fn splitCandidate(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, base: abi.Algo, limit: usize) !?abi.Heuristic {
+fn splitCandidate(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, base: abi.Algo, limit: usize, comptime parts: usize) !?abi.Heuristic {
     const ext = api.split_k orelse return null;
-    const parts = 4;
-    if (g.half or d.k < 1024 or d.k % parts != 0 or d.m % 128 != 0 or d.n % 128 != 0 or
+    // K retains four-element alignment. cuBLASLt can handle an uneven
+    // final partition when K is not divisible by five. Require AlgoCheck.
+    if (g.half or d.k < 1024 or d.k % 4 != 0 or d.m % 128 != 0 or d.n % 128 != 0 or
         @min(d.m, d.n) > d.k / 2 or d.m * d.n > limit / (parts * @sizeOf(f32))) return null;
 
     var algo = base;
@@ -85,12 +88,19 @@ pub fn choose(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, w
     }
     if (report.count == 0) return error.UnsupportedAlgorithm;
     // Never displace the reference or increase the four-candidate bound.
-    const split = if (policy == .split_k) try splitCandidate(g, api, d, lt, selected[0].algo, limit) else null;
+    const split = if (policy == .split_k) try splitCandidate(g, api, d, lt, selected[0].algo, limit, 4) else null;
+    const wider = if (split != null) try splitCandidate(g, api, d, lt, selected[0].algo, limit, 5) else null;
     if (split) |*candidate| {
-        const i: usize = @min(report.count, max_candidates - 1);
+        const slots: usize = if (wider != null) 2 else 1;
+        const i: usize = @min(report.count, max_candidates - slots);
         selected[i] = candidate;
         report.count = i + 1;
         report.split_k_index = i;
+    }
+    if (wider) |*candidate| {
+        report.split_k_five_index = report.count;
+        selected[report.count] = candidate;
+        report.count += 1;
     }
     const candidates = selected[0..report.count];
     var max_bytes: usize = 0;

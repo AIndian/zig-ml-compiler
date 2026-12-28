@@ -194,6 +194,77 @@ class SubmissionPairs(unittest.TestCase):
             replay_pairs.summarize(rows, submission=True)
 
 
+def tail_rows(ns=1000, offered=True, selected=True):
+    rows = submission_rows(ns)
+    for row in rows:
+        candidate = row["submission"] is not None
+        blocks = row["pair"] + 1
+        workers = 4 if candidate else 1
+        record = dict(local_calls=(1020-workers)*blocks, worker_calls=workers*blocks,
+                      switches=blocks, slow_starts=3*blocks)
+        report = row["tuning"] | dict(split_k_five_index=None)
+        if candidate and offered:
+            tails = [1200, 1100, 1000 if selected else 1300]
+            report.update(count=3, ids=[20]*3, workspace_bytes=[0, 8 << 20, 10 << 20],
+                          split_k_five_index=2, selected=2 if selected else 1,
+                          median_ns=[1000, 1050, 1000], single_p95_ns=tails,
+                          window_p95_ns=[[t]*3 for t in tails])
+        # Only p99 reaches these slower calls. Both fallback paths lose.
+        slow = 6000 if not candidate else 4000 if offered and selected else 7000
+        row.update(comparison="tails", tail_tuning=candidate, tuning=report, submission=record,
+                   workspace_bytes=report["workspace_bytes"][report["selected"]],
+                   wall_ns=row["wall_ns"][:970] + [slow]*30)
+    return rows
+
+
+class TailPairs(unittest.TestCase):
+    def test_pool_five_processes_and_include_both_kinds_of_fallback(self):
+        more = [tail_rows(1100), tail_rows(1200), tail_rows(1300, offered=False),
+                tail_rows(1400, selected=False)]
+        with redirect_stdout(StringIO()) as text:
+            replay_pairs.summarize(tail_rows(), tails=True, additional=more)
+        output = text.getvalue()
+        self.assertIn("Previous totals including warmups local_calls=101900 worker_calls=100 switches=100", output)
+        self.assertIn("Candidate totals including warmups local_calls=101600 worker_calls=400 switches=100", output)
+        self.assertIn("Five-way split-K offered in 4/5 processes, selected in 3/5", output)
+        self.assertIn("resident | median | 2.000 1.200 | 2.000 1.000 | 100/100", output)
+        self.assertIn("resident | p95 | 2.000 1.400 | 2.000 1.000 | 100/100", output)
+        self.assertIn("resident | p99 | 6.000 7.000 | 2.000 1.000 | 60/100", output)
+
+    def test_reject_wrong_limits_and_missing_evidence_on_either_side(self):
+        rows = tail_rows()
+        five = rows[1]["tuning"].copy()
+        del five["split_k_five_index"]
+        for index, field, value in ((0, "tail_tuning", True), (1, "tail_tuning", False),
+                                    (0, "submission", None), (1, "submission", None),
+                                    (0, "submission", rows[1]["submission"]),
+                                    (1, "submission", rows[1]["submission"] | dict(worker_calls=5, local_calls=1015)),
+                                    (0, "workspace_bytes", 10 << 20), (1, "workspace_bytes", 8 << 20),
+                                    (1, "tuning", five), (4, "idle_ms", 10)):
+            altered = rows.copy()
+            altered[index] = rows[index] | {field: value}
+            with self.subTest(index=index, field=field), redirect_stdout(StringIO()), self.assertRaises(ValueError):
+                replay_pairs.summarize(altered, tails=True)
+        del rows[0]["tail_tuning"]
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "tail tuning policy"):
+            replay_pairs.summarize(rows, tails=True)
+
+    def test_check_cumulative_counters_and_tuning_per_side(self):
+        # The second pair reverses order. Each block must still match its own previous path.
+        for first, second in ((0, 3), (1, 2)):
+            rows = tail_rows()
+            rows[first]["submission"]["slow_starts"] = 9
+            with self.subTest(first=first), redirect_stdout(StringIO()), self.assertRaisesRegex(
+                    ValueError, "counter progression"):
+                replay_pairs.summarize(rows, tails=True)
+            rows = tail_rows()
+            tuning = rows[second]["tuning"]
+            tuning["median_ns"] = [1001, *tuning["median_ns"][1:]]
+            with self.subTest(second=second), redirect_stdout(StringIO()), self.assertRaisesRegex(
+                    ValueError, "algorithm changed"):
+                replay_pairs.summarize(rows, tails=True)
+
+
 def queue_rows():
     rows = []
     for kind, m in (("sweep", 1), ("sweep", 4), ("sweep", 16), ("sweep", 64), ("residual", 16)):

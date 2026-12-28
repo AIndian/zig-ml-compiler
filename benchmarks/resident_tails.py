@@ -51,7 +51,7 @@ def display(label, workers):
     return row["wall"]
 
 
-def report(paths, confirmation=()):
+def report(paths, confirmation=(), *, require_below_limit=True, require_workers=False, max_pooled_p99_ns=None):
     qualify.require(len(paths) == 3, "expected three matrices")
     qualify.require(len(confirmation) in (0, 3), "expected three confirmation matrices")
     expected = None
@@ -79,21 +79,31 @@ def report(paths, confirmation=()):
     print("Run.worker Calls WallP95 EventP95 P95(wall-event) WallOver BothOver LongestWallStreak WallP95Status")
     # The historical flag is defined for a fixed set of three matrices.
     # Report it separately for each set, even when the pooled result differs.
-    below = 0
+    below = workers_below = 0
     for start in range(0, len(runs), 3):
         group = runs[start:start + 3]
         p95s = []
         for i, workers in enumerate(group, start + 1):
             for j, calls in enumerate(workers, 1):
-                display(f"{i}.{j}", [calls])
+                workers_below += display(f"{i}.{j}", [calls]) < LIMIT_NS
             p95s.append(display(f"Run{i}", workers))
         display("Pooled", [worker for workers in group for worker in workers])
         print("Repeated wall p95 regression", "YES" if min(p95s) > LIMIT_NS else "NO")
         below += sum(p95 < LIMIT_NS for p95 in p95s)
+    all_workers = [worker for workers in runs for worker in workers]
     if confirmation:
-        display("Combined", [worker for workers in runs for worker in workers])
+        display("Combined", all_workers)
+    # Compute one p99 from the raw calls, including all confirmation workers.
+    p99 = qualify.stats([wall for calls in all_workers for wall, _ in calls])["p99"]
     print(f"Matrix wall p95 strictly below {LIMIT_NS/1000:.3f} us {below}/{len(runs)}")
-    return passed == below == len(runs)
+    print(f"Worker wall p95 strictly below {LIMIT_NS/1000:.3f} us {workers_below}/{len(all_workers)}")
+    print(f"Combined wall p99 {p99/1000:.3f} us ({p99} ns)")
+    if max_pooled_p99_ns is not None:
+        print(f"Combined wall p99 strictly below {max_pooled_p99_ns} ns",
+              "YES" if p99 < max_pooled_p99_ns else "NO")
+    return ((not (require_below_limit or require_workers) or passed == below == len(runs))
+            and (not require_workers or workers_below == len(all_workers))
+            and (max_pooled_p99_ns is None or p99 < max_pooled_p99_ns))
 
 
 def main(argv=None):
@@ -103,12 +113,19 @@ def main(argv=None):
                         help="Additional series from the same build and environment")
     parser.add_argument("--require-below-limit", action="store_true",
                         help="Require every matrix to pass release checks and have resident wall p95 below 69.08 us")
+    parser.add_argument("--require-workers", action="store_true",
+                        help="Require --require-below-limit checks and every worker wall p95 below 69.08 us")
+    parser.add_argument("--max-pooled-p99-ns", type=int, metavar="NS",
+                        help="Require the wall p99 pooled over all supplied calls to be strictly below NS")
     args = parser.parse_args(argv)
+    if args.max_pooled_p99_ns is not None and args.max_pooled_p99_ns <= 0:
+        parser.error("--max-pooled-p99-ns must be a positive integer")
     try:
-        passed = report(args.files, args.confirm)
+        passed = report(args.files, args.confirm, require_below_limit=args.require_below_limit,
+                        require_workers=args.require_workers, max_pooled_p99_ns=args.max_pooled_p99_ns)
     except (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, ArithmeticError) as exc:
         parser.error(f"Invalid evidence: {exc}")
-    if args.require_below_limit and not passed:
+    if not passed:
         raise SystemExit(1)
 
 

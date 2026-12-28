@@ -87,6 +87,66 @@ test "adaptive resident hands off one replay after slow starts and finishes on t
     try fails(error.NotInitialized, resident.run());
 }
 
+test "burst submission caps handoffs and stops immediately on a slow helper start" {
+    // Drive the detector deterministically while executing real GPU work.
+    // Only the host clock is synthetic. CUDA events remain on the stream.
+    const Probe = struct {
+        const H = ?*anyopaque;
+        var original: *const cuda.Api = undefined;
+        var start: H = null;
+        var starts: usize = 0;
+        threadlocal var tick: i96 = 0;
+
+        fn now(_: H, _: std.Io.Clock) std.Io.Timestamp {
+            return .{ .nanoseconds = tick };
+        }
+
+        fn record(event: H, stream: H) callconv(.c) c_int {
+            if (event == start) {
+                starts += 1;
+                tick += switch (starts) {
+                    1, 2, 7, 8, 10 => @as(i96, 12_001),
+                    else => 12_000,
+                };
+            }
+            return original.cudaEventRecord(event, stream);
+        }
+    };
+    var io = std.testing.io;
+    var table = io.vtable.*;
+    table.now = Probe.now;
+    io.vtable = &table;
+    var api = try cuda.Api.open();
+    defer api.close();
+    var hooks = api;
+    var d: cuda.Diagnostic = .{};
+    const Model = ml.compile(.{ .rows = 1, .cols = 2 }, &.{.{ .matmul = .{ .rows = 2, .cols = 2 } }});
+    var model = try cuda.prepare(&hooks, Model.plan, &.{ 2, 0, 0, 3 }, .{}, &d);
+    defer model.deinit();
+    var req = try model.request(&d);
+    defer req.deinit();
+    try req.enableReplay();
+    Probe.original = &api;
+    Probe.start = req.start;
+    hooks.cudaEventRecord = Probe.record;
+    var resident: cuda.Resident(@TypeOf(req)) = .{};
+    try resident.initBurst(&req, io);
+    defer resident.deinit();
+    // Starts 3–6 use a complete burst. Start 10 ends the second one early.
+    for ([_]usize{ 0, 0, 1, 2, 3, 4, 4, 4, 5, 6, 6 }, 1..) |workers, i| {
+        const v: f32 = @floatFromInt(i);
+        try req.upload(&.{ v, -v });
+        try resident.run();
+        try std.testing.expectEqual(workers, resident.stats.worker_calls);
+        try std.testing.expectEqual(i, Probe.starts);
+        _ = try req.elapsedNs();
+        var out: [2]f32 = undefined;
+        try req.download(&out);
+        try same(f32, &.{ v * 2, -v * 3 }, &out);
+    }
+    try std.testing.expect(resident.stats.switches == 2 and resident.stats.slow_starts == 5);
+}
+
 test "resident worker joins on initialization failure and propagates a failed replay without retry" {
     const Fault = struct {
         var calls: usize = 0;
@@ -117,7 +177,7 @@ test "resident worker joins on initialization failure and propagates a failed re
     hooks.cuCtxSetCurrent = api.cuCtxSetCurrent;
     hooks.graphs.?.cudaGraphLaunch = Fault.fail;
     try resident.init(&req, std.testing.io);
-    resident.remote = true;
+    resident.remaining = 1;
     try fails(error.CudaRuntimeFailure, resident.run());
     try std.testing.expect(d.status == 709 and Fault.calls == 1);
     try fails(error.RequestFailed, resident.run());
