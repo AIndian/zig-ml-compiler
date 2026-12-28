@@ -7,7 +7,7 @@ const ref = @import("bench_reference.zig");
 const clock = std.Io.Clock.awake;
 const alloc = std.heap.page_allocator;
 const Mode = enum { host, resident, queued, direct };
-const Comparison = enum { replay, dense128, residual128, latency, queue, split_k, submission, tails };
+const Comparison = enum { replay, dense128, residual128, latency, queue, split_k, submission, tails, width128 };
 const pairs = 20;
 const warmups = 20;
 const calls = 1000;
@@ -35,9 +35,12 @@ fn measure(comptime s: qualification.Case, comptime modes: []const Mode, compari
     const tails = comparison == .tails;
     const split_k = comparison == .split_k;
     const latency = comparison == .latency or split_k or tails;
-    const compare_kernels = comparison == .dense128 or comparison == .residual128;
+    // Small host pairs share one packed model. Only the resident pair
+    // compares packed dispatch against the original cuBLASLt product.
+    const wide_batch = comparison == .width128 and s.m == 256;
+    const compare_kernels = comparison == .dense128 or comparison == .residual128 or wide_batch;
     var gpu = try cuda.prepare(api, Model.plan, params, .{
-        .dense128 = comparison != .dense128,
+        .dense128 = comparison != .dense128 and !wide_batch,
         .residual128 = comparison != .residual128,
         .tune = s.kind == .large,
         .tune_latency = split_k or submission or tails,
@@ -57,8 +60,9 @@ fn measure(comptime s: qualification.Case, comptime modes: []const Mode, compari
         return error.ExpectedDense128Comparison;
     if (comparison == .residual128 and (!gpu.products[0].fused or !second.usesResidual128()))
         return error.ExpectedResidual128Comparison;
-    if ((latency or submission) and (!gpu.products[0].fused or !second.products[0].fused))
+    if ((latency or submission or comparison == .width128) and (!gpu.products[0].fused or !second.products[0].fused))
         return error.RequiresFusedControl;
+    if (comparison == .width128 and !second.usesDense128()) return error.ExpectedPackedKernel;
     if (comparison == .queue and (!gpu.usesDense128() or gpu.usesResidual128() != (s.kind == .residual)))
         return error.ExpectedPackedKernel;
     var baseline = try gpu.request(&d);
@@ -71,6 +75,7 @@ fn measure(comptime s: qualification.Case, comptime modes: []const Mode, compari
         if (mode != .direct) {
             if (comparison != .replay) try baseline.enableReplay();
             try candidate.enableReplay();
+            if (comparison == .width128 and mode == .host) try candidate.enableMappedOutput(2048);
             if (comparison == .queue) {
                 // Only the candidate can combine submissions. Both requests
                 // use the same packed model and receive 50 enqueue calls.
@@ -113,6 +118,7 @@ fn measureBlocks(
         for (0..2) |position| {
             const is_candidate = (position + pair) % 2 == 1;
             const use_adaptive = tails or (submission and is_candidate);
+            const use_mapped = mode == .host and comparison == .width128 and is_candidate;
             const adaptive = if (is_candidate) &updated else &original;
             const req = if (is_candidate) candidate else baseline;
             const model = req.model;
@@ -123,7 +129,10 @@ fn measureBlocks(
                 if (i == warmups) try ref.poison(req, output);
                 const submissions: usize = if (i < warmups) 1 else group;
                 const start = clock.now(io);
-                if (use_adaptive) {
+                if (use_mapped) {
+                    // Include both CUDA events, the wait and the CPU copy.
+                    try req.runMapped(input, output);
+                } else if (use_adaptive) {
                     try adaptive.run();
                 } else {
                     try req.begin();
@@ -153,6 +162,7 @@ fn measureBlocks(
                 .position = position,
                 .comparison = comparison,
                 .idle_ms = idle_ms,
+                .mapped_output_bytes = if (req.mapped_output) |mapped| mapped.values.len * 4 else 0,
                 .submission = if (use_adaptive) adaptive.stats else null,
                 .tail_tuning = tails and is_candidate,
                 .dense128 = req.model.usesDense128(),
@@ -196,12 +206,21 @@ pub fn main(init: std.process.Init) !void {
         .submission
     else if (args.len == 2 and std.mem.eql(u8, args[1], "--tails"))
         .tails
+    else if (args.len == 2 and std.mem.eql(u8, args[1], "--width128"))
+        .width128
     else
         return error.InvalidMode;
     var api = try cuda.Api.open();
     defer api.close();
     var buf: [8192]u8 = undefined;
     var out = std.Io.File.Writer.init(.stdout(), init.io, &buf);
+    if (comparison == .width128) {
+        inline for (.{ 1, 4 }) |batch| {
+            try measure(.{ .kind = .sweep, .m = batch, .k = 128, .n = 128 }, &.{.host}, comparison, &api, init.io, &out.interface);
+        }
+        try measure(.{ .kind = .sweep, .m = 256, .k = 128, .n = 128 }, &.{.resident}, comparison, &api, init.io, &out.interface);
+        return;
+    }
     if (comparison == .latency or comparison == .split_k or comparison == .submission or comparison == .tails) {
         if (comparison == .latency)
             try measure(.{ .kind = .large, .m = 1024, .k = 1024, .n = 1024 }, &.{ .direct, .resident }, comparison, &api, init.io, &out.interface);

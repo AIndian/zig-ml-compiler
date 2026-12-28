@@ -69,6 +69,8 @@ test "packed dense and both residual add orders match f64 on fresh calls and cha
         .{ .m = 7 },
         .{ .m = 16 },
         .{ .m = 64, .options = .{ .residual128 = false } },
+        .{ .m = 65 },
+        .{ .m = 256 },
         .{ .m = 1, .variant = .residual },
         .{ .m = 7, .variant = .reversed },
         .{ .m = 16, .variant = .residual },
@@ -82,8 +84,8 @@ test "packed dense and both residual add orders match f64 on fresh calls and cha
         var req = try gpu.request(&d);
         defer req.deinit();
         try expect(req.scratch == null and req.buffer_bytes == (plan.input_len + plan.output_len) * 4);
-        var x: [64 * 128]f32 = undefined;
-        var y: [64 * 128]f32 = undefined;
+        var x: [256 * 128]f32 = undefined;
+        var y: [256 * 128]f32 = undefined;
         for (0..3) |pass| {
             if (pass == 1) try req.enableReplay();
             for (x[0..plan.input_len]) |*v| v.* = rng.random().float(f32) - 0.5;
@@ -100,6 +102,95 @@ test "packed dense and both residual add orders match f64 on fresh calls and cha
             }
         }
     }
+}
+
+test "mapped output observes new inputs and preserves resident replay and timing" {
+    var api = try cuda.Api.open();
+    defer api.close();
+    var d: cuda.Diagnostic = .{};
+    const plan = try (Case{ .m = 4 }).plan();
+    const params: [128 * 129]f32 = @splat(1);
+    var gpu = try cuda.prepare(&api, plan, &params, .{}, &d);
+    defer gpu.deinit();
+    var req = try gpu.request(&d);
+    defer req.deinit();
+    var x: [512]f32 = @splat(1);
+    var y: [512]f32 = undefined;
+    try std.testing.expectError(error.GraphNotCaptured, req.enableMappedOutput(2048));
+    try req.enableReplay();
+    try req.enableQueuedReplay();
+    try std.testing.expectError(error.MappedOutputTooLarge, req.enableMappedOutput(2047));
+    try std.testing.expectError(error.MappedOutputNotEnabled, req.runMapped(&x, &y));
+    try req.enableMappedOutput(2048);
+    const exec = req.mapped_output.?.exec;
+    try req.enableMappedOutput(2048);
+    try expect(req.mapped_output.?.exec == exec);
+    try expect(req.mapped_output.?.values.len == 512);
+    try std.testing.expectError(error.BufferSizeMismatch, req.runMapped(x[1..], &y));
+    try std.testing.expectError(error.BufferSizeMismatch, req.runMapped(&x, y[1..]));
+    try req.run(&x, &y);
+    for (y) |v| try expect(v == 129);
+    for (0..3) |i| {
+        for (&x, 0..) |*v, j| v.* = @as(f32, @floatFromInt(i + j / 128)) - 1;
+        @memset(&y, std.math.nan(f32));
+        @memset(req.mapped_output.?.values, std.math.nan(f32));
+        try req.runMapped(&x, &y);
+        try expect(try req.elapsedNs() > 0);
+        for (y, x) |v, input| try expect(v == @max(0, 128 * input + 1));
+        try std.testing.expectError(error.OutputNotReady, req.download(&y));
+        try req.begin();
+        try std.testing.expectError(error.RequestBusy, req.runMapped(&x, &y));
+        try req.enqueue();
+        try req.finish();
+        var resident: [512]f32 = undefined;
+        try req.download(&resident);
+        try std.testing.expectEqualSlices(f32, &y, &resident);
+    }
+}
+
+test "mapped setup is retryable and a failed wait never publishes output" {
+    const Fault = struct {
+        fn noMemory(_: *?*anyopaque, _: ?*anyopaque, _: c_ulonglong) callconv(.c) c_int {
+            return 2;
+        }
+        fn reject(_: ?*anyopaque) callconv(.c) c_int {
+            return 1;
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    var d: cuda.Diagnostic = .{};
+    const plan = try (Case{ .m = 1 }).plan();
+    const params: [128 * 129]f32 = @splat(1);
+    var gpu = try cuda.prepare(&api, plan, &params, .{}, &d);
+    defer gpu.deinit();
+    var req = try gpu.request(&d);
+    defer req.deinit();
+    try req.enableReplay();
+    const mapping = api.mapping;
+    api.mapping = null;
+    try std.testing.expectError(error.UnsupportedMappedOutput, req.enableMappedOutput(512));
+    api.mapping = mapping;
+    const instantiate = api.graphs.?.cudaGraphInstantiate;
+    api.graphs.?.cudaGraphInstantiate = Fault.noMemory;
+    try std.testing.expectError(error.DeviceOutOfMemory, req.enableMappedOutput(512));
+    try expect(req.mapped_output == null);
+    var memory: ?*anyopaque = null;
+    try d.runtime(api.cudaMallocHost(&memory, 1024));
+    defer _ = api.cudaFreeHost(memory);
+    const buffers: [*]f32 = @ptrCast(@alignCast(memory.?));
+    try std.testing.expectError(error.DeviceOutOfMemory, req.bindTransfers(buffers[0..128], buffers[128..256]));
+    try expect(req.bound_graph == null);
+    api.graphs.?.cudaGraphInstantiate = instantiate;
+    try req.bindTransfers(buffers[0..128], buffers[128..256]);
+    req.unbindTransfers();
+    try req.enableMappedOutput(512);
+    const x: [128]f32 = @splat(1);
+    var y: [128]f32 = @splat(-1);
+    api.cudaEventSynchronize = Fault.reject;
+    try std.testing.expectError(error.CudaRuntimeFailure, req.runMapped(&x, &y));
+    for (y) |v| try expect(v == -1);
+    try std.testing.expectError(error.RequestFailed, req.runMapped(&x, &y));
 }
 
 test "residual128 borrows the caller's input and output even with replay enabled" {
@@ -270,6 +361,7 @@ test "queued replay requires a packed model and real inputs, allows capture retr
         defer req.deinit();
         try req.enableReplay();
         try std.testing.expectError(error.UnsupportedQueuedReplay, req.enableQueuedReplay());
+        try std.testing.expectError(error.UnsupportedMappedOutput, req.enableMappedOutput(512));
         try expect(req.queued_exec == null);
     }
     var gpu = try cuda.prepare(&api, plan, &params, .{}, &d);
@@ -314,10 +406,10 @@ test "dense128 excludes unsupported shapes, graph forms, precision, tuning and o
     defer api.close();
     var d: cuda.Diagnostic = .{};
     const params: [128 * 128 + 128]f32 = @splat(1);
-    const x: [65 * 128]f32 = @splat(1);
-    var y: [65 * 128]f32 = undefined;
+    const x: [257 * 128]f32 = @splat(1);
+    var y: [257 * 128]f32 = undefined;
     for ([_]Case{
-        .{ .m = 65 },
+        .{ .m = 257 },
         .{ .k = 127 },
         .{ .n = 127 },
         .{ .alpha = 0.5 },

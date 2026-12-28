@@ -32,9 +32,26 @@ def validate_latency(row, kind, candidate, comparison):
     return row["algorithm_id"], row["workspace_bytes"], report
 
 
+def validate_width128(row, mode, candidate):
+    packed = mode == "host" or candidate
+    require(row.get("comparison") == "width128" and row.get("dense128") is packed
+            and row.get("residual128") is False and row.get("fused") is True
+            and row.get("tune") is False and row.get("tune_latency") is False
+            and row.get("split_k_enabled") is False and row.get("tail_tuning") is False
+            and "tuning" in row and row["tuning"] is None, "wrong width-128 kernel or tuning policy")
+    require(type(row.get("idle_ms")) is int and row["idle_ms"] == 0 and "submission" in row
+            and row["submission"] is None, "unexpected or missing width-128 submission evidence")
+    algo, workspace = row.get("algorithm_id"), row.get("workspace_bytes")
+    require(type(algo) is int and type(workspace) is int and 0 <= workspace <= 8 << 20
+            and ((algo == -1 and workspace == 0) if packed else algo >= 0),
+            "wrong width-128 algorithm or workspace")
+    return algo, workspace
+
+
 def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=False, split_k=False,
-              submission=False, tails=False, additional=()):
-    require(sum((dense128, residual128, latency, queue, split_k, submission, tails)) <= 1, "specify one comparison")
+              submission=False, tails=False, width128=False, additional=()):
+    require(sum((dense128, residual128, latency, queue, split_k, submission, tails, width128)) <= 1,
+            "specify one comparison")
     adaptive = submission or tails
     cases = [("sweep", 1, 128, "queued"), ("sweep", 16, 128, "queued"),
              ("sweep", 64, 128, "host"), ("sweep", 64, 2048, "resident"),
@@ -48,6 +65,8 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
                  ("sweep", 256, 2048, "resident")]
     elif split_k or adaptive:
         cases = [("sweep", 256, 2048, "resident")]
+    elif width128:
+        cases = [("sweep", 1, 128, "host"), ("sweep", 4, 128, "host"), ("sweep", 256, 128, "resident")]
     elif queue:
         cases = [("sweep", m, 128, "queued") for m in (1, 4, 16, 64)]
         cases.append(("residual", 16, 128, "queued"))
@@ -58,7 +77,10 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
         fingerprint = tuple(tuple(row["wall_ns"]) for row in report)
         require(fingerprint not in fingerprints, "reused wall samples")
         fingerprints.add(fingerprint)
-    if tails:
+    if width128:
+        print("Microseconds per call with replay. Host compares ordinary and mapped output on the same packed "
+              "kernel. Resident compares cuBLASLt and the packed kernel. Wins count lower candidate wall times.")
+    elif tails:
         print("Microseconds per call, 8 MiB with single handoff then 10 MiB with burst handoff. "
               "Timings and wins include fallback on either side.")
     elif submission:
@@ -91,12 +113,17 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
             require(row["case"] == dict(kind=kind, m=m, k=width, n=width) and row["mode"] == mode
                     and row["gpu"] == rows[0]["gpu"] and row["checked"] == m * width,
                     "wrong case, device or output count")
-            replay = mode != "direct" and (latency or split_k or adaptive or dense128 or residual128 or queue or candidate)
+            replay = mode != "direct" and (latency or split_k or adaptive or dense128 or residual128
+                                          or queue or width128 or candidate)
             require(row["pair"] == pair and row["position"] == position and row["replay"] is replay,
                     "wrong pair order")
             # Older pairs predate combined submissions. New queue comparisons
             # must record the actual graph state even on the baseline side.
-            require(row.get("queued_replay", None if queue or split_k or adaptive else False) is (queue and candidate),
+            mapped = row.get("mapped_output_bytes", None if width128 else 0)
+            expected_bytes = m * width * 4 if width128 and mode == "host" and candidate else 0
+            require(type(mapped) is int and mapped == expected_bytes, "wrong mapped output size or path")
+            require(row.get("queued_replay", None if queue or split_k or adaptive or width128 else False)
+                    is (queue and candidate),
                     "wrong queued replay path")
             require(row.get("split_k_enabled", False) is (adaptive or (split_k and candidate))
                     and (not split_k or "split_k_enabled" in row),
@@ -115,7 +142,11 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
                             "invalid submission counter progression")
             else:
                 require(row.get("submission") is None and row.get("idle_ms", 0) == 0, "unexpected submission probe")
-            if queue:
+            if width128:
+                selection = validate_width128(row, mode, candidate)
+                key = j // 40, m, candidate
+                require(selections.setdefault(key, selection) == selection, "algorithm changed after preparation")
+            elif queue:
                 require(row.get("comparison") == "queue" and row.get("dense128") is True
                         and row.get("residual128") is (kind == "residual") and row.get("fused") is True
                         and row.get("tune") is False and row.get("tune_latency") is False
@@ -165,7 +196,7 @@ def summarize(rows, *, dense128=False, residual128=False, latency=False, queue=F
             offered = sum(t[index] is not None for t in tuned)
             selected = [t[index] == t["selected"] for t in tuned]
             print(f"{label} offered in {offered}/{len(tuned)} processes, selected in {sum(selected)}/{len(tuned)}.")
-        for metric in (("median", "p95", "p99") if tails else ("median", "p95")):
+        for metric in (("median", "p95", "p99") if tails or width128 else ("median", "p95")):
             def display(clock):
                 return " ".join(f"{stats([v for r in path for v in r[clock]])[metric]/group/1000:.3f}"
                                 for path in blocks)
@@ -188,7 +219,9 @@ if __name__ == "__main__":
     mode.add_argument("--split-k", action="store_true", help="Compare latency tuning without and with split-K")
     mode.add_argument("--submission", action="store_true", help="Compare local and adaptive resident submission")
     mode.add_argument("--tails", action="store_true", help="Compare single and burst handoffs with 8 and 10 MiB tuning")
+    mode.add_argument("--width128", action="store_true", help="Compare mapped host output and packed resident kernels")
     args = parser.parse_args()
     first, *others = [[json.loads(line) for line in path.read_bytes().splitlines()] for path in args.reports]
     summarize(first, dense128=args.dense128, residual128=args.residual128, latency=args.latency,
-              queue=args.queue, split_k=args.split_k, submission=args.submission, tails=args.tails, additional=others)
+              queue=args.queue, split_k=args.split_k, submission=args.submission, tails=args.tails,
+              width128=args.width128, additional=others)

@@ -92,7 +92,7 @@ class Matrix(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inconsistent submission"):
             qualify.summarize(data)
 
-    def test_tail_tuning_requires_matching_metadata_and_rows(self):
+    def tail_matrix(self):
         data = self.adaptive_matrix()
         meta = data["metadata"]
         meta.update(tail_tuning=True, split_k=True, latency_windows=3)
@@ -103,6 +103,11 @@ class Matrix(unittest.TestCase):
                     row["submission"].update(local_calls=1016, worker_calls=4, switches=1, slow_starts=2)
                     row["tuning"].update(split_k_index=None, split_k_five_index=None,
                                          window_p95_ns=[[0, 0, 0], [8, 9, 7]])
+        return data
+
+    def test_tail_tuning_requires_matching_metadata_and_rows(self):
+        data = self.tail_matrix()
+        meta = data["metadata"]
         with redirect_stdout(StringIO()):
             self.assertTrue(qualify.summarize(data, release=True))
         for key, value in (("tail_tuning", 1), ("tail_tuning", False), ("adaptive_submission", False)):
@@ -115,6 +120,55 @@ class Matrix(unittest.TestCase):
         del data["runs"][0]["rows"][0]["tail_tuning"]
         with self.assertRaisesRegex(ValueError, "inconsistent tail tuning"):
             qualify.summarize(data)
+
+    def width_matrix(self, enabled=True):
+        data = self.tail_matrix()
+        data["metadata"].update(width128=True, dense128=enabled, residual128=enabled, queued_replay=True)
+        for run in data["runs"]:
+            for row in run["rows"]:
+                c = row["case"]
+                residual = enabled and c["kind"] == "residual"
+                packed = residual or (enabled and c["kind"] == "sweep" and c["k"] == 128)
+                row.update(dense128=packed, residual128=residual, queued_replay=packed,
+                           mapped_output_bytes={1: 512, 4: 2048}.get(c["m"], 0) if packed else 0)
+                row["decision"]["dense128"] = packed
+        return data
+
+    def test_width128_requires_consistent_batch_256_and_mapped_records(self):
+        data = self.width_matrix()
+        meta = data["metadata"]
+        with redirect_stdout(StringIO()):
+            self.assertTrue(qualify.summarize(data, release=True))
+        for key in ("replay", "tail_tuning", "dense128", "queued_replay", "width128"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                qualify.summarize(data | dict(metadata={k: v for k, v in meta.items() if k != key}))
+        for value in (1, False, None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "width128 metadata"):
+                qualify.summarize(data | dict(metadata=meta | dict(width128=value)))
+        rows = data["runs"][0]["rows"]
+        for idx, value in ((2, 0), (3, 2048.0), (3, 512), (4, 8192), (6, -1), (8, 8192), (21, False)):
+            with self.subTest(idx=idx, value=value), self.assertRaisesRegex(ValueError, "mapped output"):
+                qualify.validate_case(rows[idx] | dict(mapped_output_bytes=value), qualify.CASES[idx], 0)
+        with self.assertRaisesRegex(ValueError, "queued replay"):
+            qualify.validate_case(rows[6] | dict(queued_replay=False), qualify.CASES[6], 0)
+        rows[6]["dense128"] = rows[6]["decision"]["dense128"] = rows[6]["queued_replay"] = False
+        with self.assertRaisesRegex(ValueError, "inconsistent dense128"):
+            qualify.summarize(data)
+        del rows[0]["mapped_output_bytes"]
+        with self.assertRaisesRegex(ValueError, "inconsistent mapped output"):
+            qualify.summarize(data)
+
+    def test_width128_fallback_and_historical_rows_do_not_map_outputs(self):
+        data = self.width_matrix(enabled=False)
+        with redirect_stdout(StringIO()):
+            self.assertTrue(qualify.summarize(data, release=True))
+        data["runs"][0]["rows"][3]["mapped_output_bytes"] = 2048
+        with self.assertRaisesRegex(ValueError, "mapped output"):
+            qualify.summarize(data)
+        old = self.tail_matrix()
+        old["runs"][0]["rows"][0]["mapped_output_bytes"] = 0
+        with self.assertRaisesRegex(ValueError, "inconsistent mapped output"):
+            qualify.summarize(old)
 
     def test_burst_handoffs_are_bounded_and_preserve_legacy_limit(self):
         for workers in range(10):

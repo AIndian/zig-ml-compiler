@@ -20,6 +20,15 @@ pub fn Request(comptime Model: type) type {
             input: []const f32,
             output: []f32,
         };
+        const Capture = union(enum) {
+            resident,
+            transfers: Transfers,
+            mapped: *anyopaque,
+        };
+        const MappedOutput = struct {
+            values: []f32,
+            exec: *anyopaque,
+        };
         const BoundGraph = struct {
             buffers: Transfers,
             exec: *anyopaque,
@@ -46,6 +55,7 @@ pub fn Request(comptime Model: type) type {
         queued_calls: u8 = 0,
         first_enqueue: bool = true,
         bound_graph: ?BoundGraph = null,
+        mapped_output: ?MappedOutput = null,
         buffer_bytes: usize,
         state: enum { idle, recording, completed, failed } = .idle,
         input_ready: bool = false,
@@ -81,6 +91,10 @@ pub fn Request(comptime Model: type) type {
             if (self.state == .recording) self.flushQueued() catch {};
             if (self.stream) |s| _ = api.cudaStreamSynchronize(s);
             self.unbindTransfers();
+            if (self.mapped_output) |mapped| {
+                _ = api.graphs.?.cudaGraphExecDestroy(mapped.exec);
+                _ = api.cudaFreeHost(mapped.values.ptr);
+            }
             if (self.queued_exec) |exec| _ = api.graphs.?.cudaGraphExecDestroy(exec);
             if (self.graph_exec) |exec| _ = api.graphs.?.cudaGraphExecDestroy(exec);
             for ([_]Handle{ self.cast_buffer, self.workspace, self.scratch, self.output, self.input }) |ptr| {
@@ -254,7 +268,55 @@ pub fn Request(comptime Model: type) type {
             if (self.queued_exec != null) return;
             self.state = .idle;
             self.output_ready = false;
-            self.queued_exec = try self.captureGraph(null, queue_width);
+            self.queued_exec = try self.captureGraph(.resident, queue_width);
+        }
+
+        /// Capture a second graph whose packed kernel writes directly to a
+        /// request-owned page-locked result. The ordinary device output and
+        /// resident graph stay available. No caller address is captured.
+        pub fn enableMappedOutput(self: *Self, byte_limit: usize) !void {
+            try self.ready();
+            if (!self.replay_enabled) return error.GraphNotCaptured;
+            if (!self.model.usesDense128()) return error.UnsupportedMappedOutput;
+            const n = self.model.plan.output_len;
+            const bytes = n * @sizeOf(f32);
+            if (bytes > byte_limit) return error.MappedOutputTooLarge;
+            if (self.mapped_output != null) return;
+            const mapping = self.api.mapping orelse return error.UnsupportedMappedOutput;
+            const d = self.diagnostic;
+            d.operation = "cudaHostAlloc";
+            var host: Handle = null;
+            try d.runtime(mapping.cudaHostAlloc(&host, bytes, abi.cudaHostAllocMapped));
+            const ptr = host orelse return error.DeviceOutOfMemory;
+            errdefer _ = self.api.cudaFreeHost(ptr);
+            d.operation = "cudaHostGetDevicePointer";
+            var device: Handle = null;
+            try d.runtime(mapping.cudaHostGetDevicePointer(&device, ptr, 0));
+            const values: [*]f32 = @ptrCast(@alignCast(ptr));
+            // Publish only after capture succeeds. A fallible initializer
+            // could otherwise leave a partial value pointing at freed memory.
+            const exec = try self.captureGraph(.{ .mapped = device orelse return error.UnsupportedMappedOutput }, 1);
+            self.mapped_output = .{ .values = values[0..n], .exec = exec };
+        }
+
+        /// One timed host prediction. Upload the current input, let the GPU
+        /// write the mapped result, then publish it only after the event wait.
+        /// The uploaded input can be replayed. No new device result exists.
+        pub fn runMapped(self: *Self, input: []const f32, output: []f32) !void {
+            try self.ready();
+            const mapped = self.mapped_output orelse return error.MappedOutputNotEnabled;
+            if (input.len != self.model.plan.input_len or output.len != mapped.values.len)
+                return error.BufferSizeMismatch;
+            try self.begin();
+            {
+                errdefer self.abort();
+                try self.copy(self.input, input.ptr, input.len, abi.cudaMemcpyHostToDevice);
+                self.input_ready = true;
+                self.output_ready = false;
+                try self.launchExec(mapped.exec, "mappedOutput");
+            }
+            try self.finish();
+            @memcpy(output, mapped.values);
         }
 
         /// Bind a disjoint pair of page-locked buffers for runSync only.
@@ -271,7 +333,8 @@ pub fn Request(comptime Model: type) type {
             if (if (x <= y) y - x < input.len * 4 else x - y < output.len * 4)
                 return error.OverlappingBuffers;
             const buffers: Transfers = .{ .input = input, .output = output };
-            self.bound_graph = .{ .buffers = buffers, .exec = try self.captureGraph(buffers, 1) };
+            const exec = try self.captureGraph(.{ .transfers = buffers }, 1);
+            self.bound_graph = .{ .buffers = buffers, .exec = exec };
         }
 
         pub fn unbindTransfers(self: *Self) void {
@@ -306,16 +369,17 @@ pub fn Request(comptime Model: type) type {
                 try self.dispatch(self.input, self.output);
                 try d.runtime(self.api.cudaStreamSynchronize(self.stream));
             }
-            self.graph_exec = try self.captureGraph(null, 1);
+            self.graph_exec = try self.captureGraph(.resident, 1);
         }
 
-        fn recordGraph(self: *Self, buffers: ?Transfers, count: usize) !void {
-            if (buffers) |b| try self.copy(self.input, b.input.ptr, b.input.len, abi.cudaMemcpyHostToDevice);
-            for (0..count) |_| try self.dispatch(self.input, self.output);
-            if (buffers) |b| try self.copy(b.output.ptr, self.output, b.output.len, abi.cudaMemcpyDeviceToHost);
+        fn recordGraph(self: *Self, target: Capture, count: usize) !void {
+            if (target == .transfers) try self.copy(self.input, target.transfers.input.ptr, target.transfers.input.len, abi.cudaMemcpyHostToDevice);
+            const output = if (target == .mapped) target.mapped else self.output;
+            for (0..count) |_| try self.dispatch(self.input, output);
+            if (target == .transfers) try self.copy(target.transfers.output.ptr, self.output, target.transfers.output.len, abi.cudaMemcpyDeviceToHost);
         }
 
-        fn captureGraph(self: *Self, buffers: ?Transfers, count: usize) !*anyopaque {
+        fn captureGraph(self: *Self, target: Capture, count: usize) !*anyopaque {
             const graphs = self.api.graphs.?;
             const d = self.diagnostic;
             d.* = .{ .device = self.model.info.device, .operation = "capture" };
@@ -326,7 +390,7 @@ pub fn Request(comptime Model: type) type {
             try d.runtime(graphs.cudaStreamBeginCapture(self.stream, abi.cudaStreamCaptureModeThreadLocal));
             // A failed dispatch can still produce a partial graph. Always
             // end capture before synchronizing or releasing this stream.
-            self.recordGraph(buffers, count) catch |err| {
+            self.recordGraph(target, count) catch |err| {
                 _ = graphs.cudaStreamEndCapture(self.stream, &graph);
                 return err;
             };

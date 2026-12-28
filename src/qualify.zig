@@ -156,6 +156,10 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
     // The first resident enqueue remains immediate. Each further group of
     // eight calls can share a host submission, still executing eight kernels.
     if (gpu.usesDense128()) try req.enableQueuedReplay();
+    // A tiny result can be stored directly in mapped host memory. Keep
+    // the input upload, event pair, wait and CPU copy inside each call.
+    const mapped_host = s.kind == .sweep and gpu.usesDense128() and Model.output_len * 4 <= 2048;
+    if (mapped_host) try req.enableMappedOutput(2048);
     var resident: cuda.Resident(@TypeOf(req)) = .{};
     defer resident.deinit();
     if (latency) try resident.initBurst(&req, io);
@@ -228,7 +232,8 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
             const start = clock.now(io);
             const calls = if (j < warm) 1 else group;
             const adaptive = latency and mode == .resident;
-            if (gpu_time and !adaptive) try req.begin();
+            const own_events = adaptive or (mapped_host and mode == .host);
+            if (gpu_time and !own_events) try req.begin();
             for (0..calls) |_| {
                 switch (mode) {
                     .cpu => {
@@ -242,7 +247,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
                         try runner.run(input, scratch, y);
                         std.mem.doNotOptimizeAway(y);
                     },
-                    .host => try req.enqueueHost(input, y),
+                    .host => if (mapped_host) try req.runMapped(input, y) else try req.enqueueHost(input, y),
                     .resident => if (adaptive) try resident.run() else try req.enqueue(),
                     .queued => try req.enqueue(),
                     .direct => {
@@ -252,7 +257,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
                     },
                 }
             }
-            if (gpu_time and !adaptive) try req.finish();
+            if (gpu_time and !own_events) try req.finish();
             const ns = elapsed(io, start);
             if (j < warm) continue;
             wall[i][offset + j - warm] = ns;
@@ -280,6 +285,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .replay = req.replay_enabled,
         .queued_replay = req.queued_exec != null,
         .dense128 = gpu.usesDense128(),
+        .mapped_output_bytes = if (req.mapped_output) |mapped| mapped.values.len * 4 else 0,
         .residual128 = gpu.usesResidual128(),
         .first_cpu_ns = first_cpu,
         .first_host_ns = first_host,

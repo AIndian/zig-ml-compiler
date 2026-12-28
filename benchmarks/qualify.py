@@ -45,9 +45,9 @@ def execution_order(order, balanced):
     return [mode for block in rotations + [block[::-1] for block in rotations] for mode in block]
 
 
-def eligible_dense128(case):
+def eligible_dense128(case, width128=False):
     kind, m, k, n = case
-    return kind == "sweep" and k == n == 128 and m <= 64
+    return kind == "sweep" and k == n == 128 and m <= (256 if width128 else 64)
 
 
 def latency_case(case):
@@ -137,10 +137,16 @@ def validate_case(row, case, rep, balanced=False):
     residual = row.get("residual128", False)
     require(type(residual) is bool and (not residual or
             (kind == "residual" and row.get("dense128") is True)), "invalid residual128 dispatch")
+    # Older rows support batches through 64 and have no mapped host output.
+    width128 = "mapped_output_bytes" in row
     if "dense128" in row:
         require(type(row["dense128"]) is bool and
-                (not row["dense128"] or (eligible_dense128(case) or residual) and row["workspace_bytes"] == 0),
+                (not row["dense128"] or (eligible_dense128(case, width128) or residual) and row["workspace_bytes"] == 0),
                 "invalid dense128 dispatch")
+    if width128:
+        mapped = row["mapped_output_bytes"]
+        expected = 4 * m * n if kind == "sweep" and m <= 4 and row.get("dense128") else 0
+        require("dense128" in row and type(mapped) is int and mapped == expected, "invalid mapped output bytes")
     if "queued_replay" in row:
         require(row.get("replay") is True and type(row["queued_replay"]) is bool and
                 row["queued_replay"] is row.get("dense128"), "invalid queued replay")
@@ -264,7 +270,7 @@ def collect(zig, repetitions, balanced=False):
     meta = dict(revision=output("git", "rev-parse", "HEAD"), os=platform.platform(), zig=output(zig, "version"),
                 processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced, replay=True,
                 tune_latency=True, latency_windows=3, queued_replay=True, split_k=True, adaptive_submission=True,
-                tail_tuning=True,
+                tail_tuning=True, width128=True,
                 gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
@@ -286,7 +292,8 @@ def collect(zig, repetitions, balanced=False):
                     row = json.loads(line)
                     case = CASES[(len(rows) + rep*5) % len(CASES)]
                     validate_case(row, case, rep, balanced)
-                    if eligible_dense128(case):
+                    require("mapped_output_bytes" in row, "missing mapped output bytes")
+                    if eligible_dense128(case, meta["width128"]):
                         meta.setdefault("dense128", row["dense128"])
                     if case[0] == "residual":
                         meta.setdefault("residual128", row["residual128"])
@@ -361,6 +368,9 @@ def summarize(data, *, release=False):
     if "tail_tuning" in meta:
         require(meta["tail_tuning"] is True and meta.get("split_k") is True
                 and meta.get("adaptive_submission") is True, "invalid tail tuning metadata")
+    if "width128" in meta:
+        require(meta["width128"] is True and meta.get("replay") is True and meta.get("tail_tuning") is True
+                and meta.get("queued_replay") is True and "dense128" in meta, "invalid width128 metadata")
     calls = 0
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
@@ -370,15 +380,16 @@ def summarize(data, *, release=False):
             require(("split_k_enabled" in row) == ("split_k" in meta), "inconsistent split-K records")
             require(("submission" in row) == ("adaptive_submission" in meta), "inconsistent submission records")
             require(("tail_tuning" in row) == ("tail_tuning" in meta), "inconsistent tail tuning records")
+            require(("mapped_output_bytes" in row) == ("width128" in meta), "inconsistent mapped output records")
             require(("tune_latency" in row) == ("tune_latency" in meta)
                     and row.get("tune_latency", False) is (meta.get("tune_latency", False) and latency_case(case)),
                     "inconsistent latency tuning records")
             residual = meta.get("residual128", False) and case[0] == "residual"
             require(("residual128" in row) == ("residual128" in meta)
                     and row.get("residual128", False) is residual, "inconsistent residual128 records")
+            packed = residual or meta.get("dense128", False) and eligible_dense128(case, meta.get("width128", False))
             require(("dense128" in row) == ("dense128" in meta) and
-                    ("dense128" not in row or row["dense128"] is (residual or meta["dense128"] and eligible_dense128(case))),
-                    "inconsistent dense128 records")
+                    ("dense128" not in row or row["dense128"] is packed), "inconsistent dense128 records")
             validate_case(row, case, rep, balanced)
             if row.get("tune_latency"):
                 require(("window_p95_ns" in row["tuning"]) == ("latency_windows" in meta),

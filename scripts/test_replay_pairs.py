@@ -265,6 +265,66 @@ class TailPairs(unittest.TestCase):
                 replay_pairs.summarize(rows, tails=True)
 
 
+def width_rows(candidate_ns=1000):
+    rows = []
+    for m, mode in ((1, "host"), (4, "host"), (256, "resident")):
+        for index in range(40):
+            pair, position = divmod(index, 2)
+            candidate = (pair + position) % 2 == 1
+            packed = mode == "host" or candidate
+            wall = candidate_ns if candidate else 2000
+            rows.append(dict(case=dict(kind="sweep", m=m, k=128, n=128), gpu={}, mode=mode,
+                             warmups=20, checked=m*128, pair=pair, position=position, idle_ms=0,
+                             replay=True, queued_replay=False, comparison="width128", submission=None,
+                             mapped_output_bytes=m*128*4 if candidate and mode == "host" else 0,
+                             dense128=packed, residual128=False, fused=True, split_k_enabled=False,
+                             tune=False, tune_latency=False, tuning=None, tail_tuning=False,
+                             algorithm_id=-1 if packed else 25, workspace_bytes=0 if packed else 256,
+                             calls_per_sample=1, wall_ns=[wall]*970 + [wall+3000]*30, event_ns=[wall//2]*1000))
+    return rows
+
+
+class Width128Pairs(unittest.TestCase):
+    def test_host_and_resident_pairs_keep_single_call_tails_and_alternating_order(self):
+        with redirect_stdout(StringIO()) as text:
+            replay_pairs.summarize(width_rows(), width128=True, additional=[width_rows(1500)])
+        for case in ("1x128 | host", "4x128 | host", "256x128 | resident"):
+            # The high tail pushes pooled wall median into the second process.
+            self.assertIn(f"{case} | median | 2.000 1.500 | 1.000 0.625 | 40/40", text.getvalue())
+            self.assertIn(f"{case} | p95 | 2.000 1.500 | 1.000 0.750 | 40/40", text.getvalue())
+            self.assertIn(f"{case} | p99 | 5.000 4.500 | 1.000 0.750 | 40/40", text.getvalue())
+
+    def test_require_mapped_output_only_on_host_candidates(self):
+        rows = width_rows()
+        for index, value in ((0, 512), (1, 2048), (2, 0), (41, 512), (42, 2048.0), (43, False),
+                             (80, 131072), (81, 2048)):
+            altered = rows.copy()
+            altered[index] = rows[index] | dict(mapped_output_bytes=value)
+            with self.subTest(index=index), redirect_stdout(StringIO()), self.assertRaisesRegex(
+                    ValueError, "mapped output"):
+                replay_pairs.summarize(altered, width128=True)
+        for field in ("mapped_output_bytes", "idle_ms", "submission", "queued_replay", "tail_tuning", "tuning"):
+            altered = rows.copy()
+            altered[0] = rows[0].copy()
+            del altered[0][field]
+            with self.subTest(field=field), redirect_stdout(StringIO()), self.assertRaises(ValueError):
+                replay_pairs.summarize(altered, width128=True)
+
+    def test_reject_fallback_or_other_policy_changes(self):
+        rows = width_rows()
+        for index, field, value in ((0, "dense128", False), (1, "dense128", False), (1, "replay", False),
+                                    (0, "submission", {}), (1, "idle_ms", 10), (1, "tune", True),
+                                    (1, "tune_latency", True), (1, "split_k_enabled", True), (1, "fused", False),
+                                    (1, "workspace_bytes", 32), (40, "comparison", "dense128"), (41, "checked", 128),
+                                    (80, "dense128", True), (80, "fused", False), (81, "dense128", False),
+                                    (80, "algorithm_id", -1), (81, "algorithm_id", 25), (82, "queued_replay", True),
+                                    (83, "algorithm_id", 27), (83, "workspace_bytes", 512)):
+            altered = rows.copy()
+            altered[index] = rows[index] | {field: value}
+            with self.subTest(index=index, field=field), redirect_stdout(StringIO()), self.assertRaises(ValueError):
+                replay_pairs.summarize(altered, width128=True)
+
+
 def queue_rows():
     rows = []
     for kind, m in (("sweep", 1), ("sweep", 4), ("sweep", 16), ("sweep", 64), ("residual", 16)):

@@ -31,7 +31,7 @@ pub const Options = struct {
     workspace_limit: usize = 8 * 1024 * 1024,
     /// Set false to exercise separate bias and ReLU even on capable hardware.
     fuse: bool = true,
-    /// Use the packed FP32 kernel for small 128-wide dense layers.
+    /// Use the packed FP32 kernel through batch 256 (64 for residuals).
     dense128: bool = true,
     /// Also allow the packed kernel to add the original input after ReLU.
     residual128: bool = true,
@@ -67,7 +67,7 @@ fn prepareDense128(model: anytype, options: Options, d: *Diagnostic) !bool {
             !(add.lhs == 0 and add.rhs == step.result)) return false;
     }
     d.select(p, 0);
-    if (d.k != 128 or d.n != 128 or d.m > 64) return false;
+    if (d.k != 128 or d.n != 128 or d.m > 256 or (residual and d.m > 64)) return false;
 
     // A system without PTX compilation can still execute a library product.
     // Decide before packing. Other driver errors must reach the caller.

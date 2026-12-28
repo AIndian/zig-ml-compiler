@@ -19,6 +19,7 @@ pub const cudaStreamCaptureModeThreadLocal = 1;
 pub const cudaEventDefault = 0;
 pub const cudaEventBlockingSync = 1;
 pub const cudaEventDisableTiming = 2;
+pub const cudaHostAllocMapped = 2;
 
 // cuda.h driver statuses when PTX cannot be compiled on this installation.
 pub const CUDA_ERROR_NO_BINARY_FOR_GPU = 209;
@@ -82,6 +83,19 @@ const SplitKApi = struct {
     }
 };
 
+// An installation without mapped host memory can still run ordinary requests.
+const MappingApi = struct {
+    cudaHostAlloc: *const fn (*Handle, usize, c_uint) callconv(.c) c_int,
+    cudaHostGetDevicePointer: *const fn (*Handle, Handle, c_uint) callconv(.c) c_int,
+
+    fn load(runtime: *Lib) ?MappingApi {
+        return .{
+            .cudaHostAlloc = runtime.lookup(@FieldType(MappingApi, "cudaHostAlloc"), "cudaHostAlloc") orelse return null,
+            .cudaHostGetDevicePointer = runtime.lookup(@FieldType(MappingApi, "cudaHostGetDevicePointer"), "cudaHostGetDevicePointer") orelse return null,
+        };
+    }
+};
+
 /// Optional as a group. A missing graph symbol leaves ordinary dispatch usable.
 const GraphApi = struct {
     cudaStreamBeginCapture: *const fn (Handle, c_int) callconv(.c) c_int,
@@ -106,6 +120,7 @@ pub const Api = struct {
     runtime: Lib,
     lt: Lib,
     graphs: ?GraphApi,
+    mapping: ?MappingApi,
     split_k: ?SplitKApi,
 
     cudaGetDeviceCount: *const fn (*c_int) callconv(.c) c_int,
@@ -167,11 +182,12 @@ pub const Api = struct {
         api.lt = Lib.open(if (windows) "cublasLt64_13.dll" else "libcublasLt.so.13") catch return error.CublasLtUnavailable;
         errdefer api.lt.close();
         api.graphs = GraphApi.load(&api.runtime);
+        api.mapping = MappingApi.load(&api.runtime);
         api.split_k = SplitKApi.load(&api.lt);
         @setEvalBranchQuota(10000);
         const info = @typeInfo(Api).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
-            if (T == Lib or T == ?GraphApi or T == ?SplitKApi) continue;
+            if (T == Lib or T == ?GraphApi or T == ?SplitKApi or T == ?MappingApi) continue;
             const lib = if (comptime std.mem.startsWith(u8, name, "cuda"))
                 &api.runtime
             else if (comptime std.mem.startsWith(u8, name, "cublasLt"))
