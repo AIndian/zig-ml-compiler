@@ -36,11 +36,19 @@ def environment(data):
         qualify.require(run["scheduling"] == worker["scheduling"]
                         and qualify.normal_schedule(run["scheduling"]), "inconsistent or restricted scheduling")
         qualify.require(all("mode_order" in row for row in run["rows"]), "missing timing order")
+    # summarize checks every worker against the first for each sweep shape.
+    # A compact-capable build can still use the original layout on some CPUs.
+    compact = None
+    if "compact_weights" in meta:
+        compact = tuple(sorted((r["case"]["m"], r["case"]["k"], r["case"]["n"])
+                               for r in worker["rows"] if r["case"]["kind"] == "sweep"
+                               and r["decision"]["cpu_compact"]))
     return (meta["revision"], meta["os"], meta["zig"], meta["processor"], meta["gpus"],
             gpu, worker["scheduling"], (qualify.uses_replay(data), meta.get("dense128"),
                                         meta.get("residual128"), meta.get("tune_latency"),
                                         meta.get("latency_windows"), meta.get("queued_replay"), meta.get("split_k"),
-                                        meta.get("adaptive_submission"), meta.get("tail_tuning"), meta.get("width128")))
+                                        meta.get("adaptive_submission"), meta.get("tail_tuning"), meta.get("width128"),
+                                        compact))
 
 
 def check_samples(data, seen):

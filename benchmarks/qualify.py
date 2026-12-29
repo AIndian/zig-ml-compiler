@@ -122,6 +122,21 @@ def validate_tuning(row, latency):
     require(best == selected, "invalid cuBLASLt selection")
 
 
+def validate_cpu_weights(decision, k, n):
+    # Historical decisions may omit both fields. With the compact policy
+    # the calibration must record the actual CPU layout, even when CUDA wins.
+    if "cpu_packed_bytes" not in decision and "cpu_compact" not in decision:
+        return
+    compact = decision.get("cpu_compact", False)
+    packed = decision.get("cpu_packed_bytes")
+    require(type(compact) is bool, "invalid compact CPU weight flag")
+    require(type(packed) is int and packed <= 1 << 20, "invalid packed CPU weight size")
+    if compact:
+        require(4 * k * n >= 64 << 10 and packed == 2 * k * n, "invalid compact CPU weight size")
+    else:
+        require(packed in (0, 4 * k * n), "invalid packed CPU weight size")
+
+
 def validate_case(row, case, rep, balanced=False):
     kind, m, k, n = case
     require(row["case"] == dict(kind=kind, m=m, k=k, n=n), "missing or misordered workload")
@@ -183,10 +198,7 @@ def validate_case(row, case, rep, balanced=False):
                 and min(d["cuda_ns"], d["cpu_ns"], row["calibration_ns"]) > 0
                 and d["device"] == ("cuda" if d["cuda_ns"] < d["cpu_ns"] else "cpu"),
                 "missing or inconsistent automatic selection")
-        if "cpu_packed_bytes" in d:
-            packed = d["cpu_packed_bytes"]
-            require(type(packed) is int and packed in (0, 4 * k * n) and packed <= 1 << 20,
-                    "invalid packed CPU weight size")
+        validate_cpu_weights(d, k, n)
         # Older snapshots recorded only the winning GPU time. Check both
         # routes when the runner reports independent transfer measurements.
         fields = ("cpu_samples", "direct_samples", "staged_samples")
@@ -270,7 +282,7 @@ def collect(zig, repetitions, balanced=False):
     meta = dict(revision=output("git", "rev-parse", "HEAD"), os=platform.platform(), zig=output(zig, "version"),
                 processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced, replay=True,
                 tune_latency=True, latency_windows=3, queued_replay=True, split_k=True, adaptive_submission=True,
-                tail_tuning=True, width128=True,
+                tail_tuning=True, width128=True, compact_weights=True,
                 gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
@@ -293,6 +305,8 @@ def collect(zig, repetitions, balanced=False):
                     case = CASES[(len(rows) + rep*5) % len(CASES)]
                     validate_case(row, case, rep, balanced)
                     require("mapped_output_bytes" in row, "missing mapped output bytes")
+                    if case[0] == "sweep":
+                        require("cpu_compact" in row["decision"], "missing compact CPU weight flag")
                     if eligible_dense128(case, meta["width128"]):
                         meta.setdefault("dense128", row["dense128"])
                     if case[0] == "residual":
@@ -371,6 +385,8 @@ def summarize(data, *, release=False):
     if "width128" in meta:
         require(meta["width128"] is True and meta.get("replay") is True and meta.get("tail_tuning") is True
                 and meta.get("queued_replay") is True and "dense128" in meta, "invalid width128 metadata")
+    if "compact_weights" in meta:
+        require(meta["compact_weights"] is True, "invalid compact_weights metadata")
     calls = 0
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
@@ -391,6 +407,13 @@ def summarize(data, *, release=False):
             require(("dense128" in row) == ("dense128" in meta) and
                     ("dense128" not in row or row["dense128"] is packed), "inconsistent dense128 records")
             validate_case(row, case, rep, balanced)
+            if case[0] == "sweep":
+                decision = row["decision"]
+                require(("cpu_compact" in decision) == ("compact_weights" in meta),
+                        "inconsistent compact CPU weight records")
+                if "compact_weights" in meta and grouped[case]:
+                    require(decision["cpu_compact"] is grouped[case][0]["decision"]["cpu_compact"],
+                            "compact CPU choice changed between workers")
             if row.get("tune_latency"):
                 require(("window_p95_ns" in row["tuning"]) == ("latency_windows" in meta),
                         "inconsistent latency windows")

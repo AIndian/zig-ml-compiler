@@ -223,6 +223,67 @@ const Case = struct {
     }
 };
 
+// Exercise the fixed-model dispatcher separately from the explicit CPU/CUDA
+// rounds. A CPU fallback would bypass the prepared panels under test.
+fn AutoCase(comptime rows: usize, comptime width: usize) type {
+    const shape = Shape{ .m = rows, .k = width, .n = width };
+    const Model = ml.compile(.{ .rows = rows, .cols = width }, &.{
+        .{ .matmul = .{ .rows = width, .cols = width } }, .{ .bias = width }, .relu,
+    });
+    const Runner = cuda.Auto(Model);
+    return struct {
+        const Self = @This();
+        runner: Runner = .{},
+        params: *[Model.param_len]f32 = undefined,
+        examples: [4]Fixture = undefined,
+        output: *[Model.output_len]f32 = undefined,
+        scratch: [Model.scratch_len]f32 = undefined,
+        variant: usize = 0,
+
+        fn init(self: *Self, api: *cuda.Api, alloc: std.mem.Allocator, io: std.Io) !void {
+            self.params = try alloc.create([Model.param_len]f32);
+            errdefer alloc.destroy(self.params);
+            for (self.params, 0..) |*x, i| x.* = @as(f32, @floatFromInt(parameter(i))) / 64;
+            self.output = try alloc.create([Model.output_len]f32);
+            errdefer alloc.destroy(self.output);
+            var built: usize = 0;
+            errdefer for (self.examples[0..built]) |*item| item.deinit(alloc);
+            for (&self.examples, 0..) |*item, i| {
+                item.* = try Fixture.init(alloc, shape, i);
+                built += 1;
+            }
+            var cache: Runner.Cache = .{};
+            try self.runner.initWithAllocator(io, api, self.params, self.examples[0].input[0..Model.input_len], &cache, .{ .pinned_limit = 0 }, alloc);
+            errdefer self.runner.deinit();
+            const d = self.runner.decision;
+            const bytes: usize = if (d.cpu_compact) 2 else 4;
+            if (d.reason != .measured or d.device != .cpu or d.cpu_packed_bytes != bytes * width * width)
+                return error.AutoCpuDispatchRequired;
+            for (0..warmups) |_| _ = try self.run();
+        }
+
+        fn deinit(self: *Self, alloc: std.mem.Allocator) void {
+            self.runner.deinit();
+            for (&self.examples) |*item| item.deinit(alloc);
+            alloc.destroy(self.output);
+            alloc.destroy(self.params);
+        }
+
+        fn info(self: *const Self) struct { m: usize, k: usize, n: usize, decision: @FieldType(Runner, "decision") } {
+            return .{ .m = rows, .k = width, .n = width, .decision = self.runner.decision };
+        }
+
+        fn run(self: *Self) !usize {
+            const example = self.examples[self.variant];
+            self.variant = (self.variant + 1) % self.examples.len;
+            @memset(self.output, std.math.nan(f32));
+            try self.runner.run(example.input[0..Model.input_len], &self.scratch, self.output);
+            if (!std.mem.eql(f32, self.output, example.expected)) return error.AutoCpuMismatch;
+            return Model.output_len;
+        }
+    };
+}
+
 fn emit(out: *std.Io.Writer, record: anytype) !void {
     try std.json.Stringify.value(record, .{}, out);
     try out.writeByte('\n');
@@ -234,10 +295,23 @@ const Run = struct {
     elapsed_ns: u64 = 0,
     rounds: u64 = 0,
     checked: u64 = 0,
+    auto_cpu_requests: u64 = 0,
+    auto_checked: u64 = 0,
     host_peak: usize = 0,
 
     fn exercise(self: *Run, io: std.Io, out: *std.Io.Writer, api: *cuda.Api, heap: *Heap, seconds: u64, interval: u64) !void {
         const alloc = heap.allocator();
+        // Release transient calibration allocations before building the
+        // eight persistent CUDA cases and recording the memory high-water mark.
+        var single: AutoCase(1, 512) = .{};
+        var batch: AutoCase(64, 128) = .{};
+        const auto_cases = .{ &single, &batch };
+        self.shape_index = shapes.len;
+        try single.init(api, alloc, io);
+        defer single.deinit(alloc);
+        self.shape_index += 1;
+        try batch.init(api, alloc, io);
+        defer batch.deinit(alloc);
         var cases: [shapes.len]Case = undefined;
         var dense128: [shapes.len]bool = undefined;
         var residual128: [shapes.len]bool = undefined;
@@ -262,6 +336,7 @@ const Run = struct {
             .seconds = seconds,
             .interval = interval,
             .shapes = shapes,
+            .auto_cases = .{ single.info(), batch.info() },
             .dense128 = dense128,
             .residual128 = residual128,
             .warmups = warmups,
@@ -285,6 +360,11 @@ const Run = struct {
                 self.rounds += 1;
                 self.checked += case.plan.output_len * 3;
             }
+            inline for (auto_cases, 0..) |item, i| {
+                self.shape_index = shapes.len + i;
+                self.auto_checked += try item.run();
+                self.auto_cpu_requests += 1;
+            }
             const now = Clock.now(io);
             const delta: u64 = @intCast(last.durationTo(now).toNanoseconds());
             // A suspended machine or hung device cannot count as a completed run.
@@ -301,6 +381,8 @@ const Run = struct {
                     .elapsed_ns = self.elapsed_ns,
                     .rounds = self.rounds,
                     .checked = self.checked,
+                    .auto_cpu_requests = self.auto_cpu_requests,
+                    .auto_checked = self.auto_checked,
                     .host_bytes = host + pinned.live,
                     .device_bytes = device.live,
                     .totals = totals,
@@ -340,6 +422,8 @@ pub fn main(init: std.process.Init) !void {
         .elapsed_ns = run.elapsed_ns,
         .rounds = run.rounds,
         .checked = run.checked,
+        .auto_cpu_requests = run.auto_cpu_requests,
+        .auto_checked = run.auto_checked,
         .error_name = if (failure) |err| @as(?[]const u8, @errorName(err)) else null,
         .shape_index = run.shape_index,
         .fallbacks = 0,

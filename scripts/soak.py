@@ -21,6 +21,7 @@ SHAPES = [(3, 5, 7, False), (17, 127, 131, False), (16, 128, 128, True),
           (256, 128, 128, True), (64, 512, 512, False)]
 DENSE128 = [(m, 128, 128, False) for m in (1, 16, 64)]
 RESIDUAL128 = (16, 128, 128, True)
+AUTO_CASES = [(1, 512, 512), (64, 128, 128)]
 
 
 def utc():
@@ -50,7 +51,7 @@ def peak_bytes(child):
     return None
 
 
-def check_setup(record, duration, interval, replay, dense128, residual128):
+def check_setup(record, duration, interval, replay, dense128, residual128, auto_cpu=False):
     require(record["event"] == "ready" and record["seconds"] == duration
             and record["interval"] == interval, "worker configuration mismatch")
     shapes = SHAPES + DENSE128 if dense128 else SHAPES
@@ -66,6 +67,25 @@ def check_setup(record, duration, interval, replay, dense128, residual128):
                     and flags == [case in cases for case in shapes], f"missing {key} coverage")
         else:
             require(key not in record, f"unexpected {key} metadata")
+    if auto_cpu:
+        cases = record.get("auto_cases")
+        require(residual128 and isinstance(cases, list) and len(cases) == len(AUTO_CASES),
+                "missing auto CPU coverage")
+        for case, shape in zip(cases, AUTO_CASES):
+            require(isinstance(case, dict) and all(type(case.get(k)) is int for k in ("m", "k", "n"))
+                    and (case["m"], case["k"], case["n"]) == shape, "unexpected auto CPU model")
+            decision = case.get("decision")
+            require(isinstance(decision, dict) and decision.get("device") == "cpu"
+                    and decision.get("reason") == "measured" and decision.get("cache_hit") is False
+                    and decision.get("pinned_bytes") == 0
+                    and all(type(decision.get(k)) is int for k in ("cpu_ns", "cuda_ns"))
+                    and 0 < decision["cpu_ns"] <= decision["cuda_ns"], "expected measured CPU dispatch")
+            compact = decision.get("cpu_compact")
+            require(type(compact) is bool and type(decision.get("cpu_packed_bytes")) is int
+                    and decision["cpu_packed_bytes"] == shape[1] * shape[2] * (2 if compact else 4),
+                    "incorrect auto CPU panel size")
+    else:
+        require("auto_cases" not in record, "unexpected auto CPU metadata")
     require((record["cpu_per_round"], record["cuda_per_round"], record["warmups"],
              record["selection"], record["precision"]) == (1, 2, 20, "explicit", "fp32"),
             "incorrect workload")
@@ -104,12 +124,26 @@ def check_progress(row, ready, previous):
             require(entry[field] >= (previous["totals"][i][field] if "totals" in previous else 0),
                     "nonmonotonic timings")
     require(elements == row["checked"], "unverified outputs")
+    if "auto_cases" in ready:
+        cycles = row["rounds"] // len(ready["shapes"])
+        require(type(row.get("auto_cpu_requests")) is int
+                and row["auto_cpu_requests"] == cycles * len(AUTO_CASES)
+                and type(row.get("auto_checked")) is int
+                and row["auto_checked"] == cycles * sum(m*n for m, _, n in AUTO_CASES),
+                "wrong auto CPU counts")
+    else:
+        require("auto_cpu_requests" not in row and "auto_checked" not in row, "unexpected auto CPU counts")
 
 
 def check_exit(end, last, seconds):
     require(end["event"] == "complete" and end["error_name"] is None, "worker did not complete")
     require(end["elapsed_ns"] >= seconds * 10**9 and all(end[k] == last[k]
             for k in ("elapsed_ns", "rounds", "checked")), "incomplete duration or counts")
+    for key in ("auto_cpu_requests", "auto_checked"):
+        if key in last:
+            require(type(end.get(key)) is int and end[key] == last[key], "incomplete auto CPU counts")
+        else:
+            require(key not in end, "unexpected auto CPU counts")
     require(end["host_outstanding_bytes"] == end["device_outstanding_bytes"] == end["fallbacks"] == 0,
             "leak or fallback")
     require(end["device_allocations"] > 0 and end["pinned_allocations"] > 0, "missing allocation accounting")
@@ -131,7 +165,8 @@ def verify(path, require_day=False):
     require(type(dense128) is bool, "invalid dense128 metadata")
     residual128 = meta.get("residual128", False)
     require(type(residual128) is bool, "invalid residual128 metadata")
-    check_setup(ready, seconds, meta["interval"], replay, dense128, residual128)
+    require("auto_cpu" not in meta or meta["auto_cpu"] is True, "invalid auto CPU metadata")
+    check_setup(ready, seconds, meta["interval"], replay, dense128, residual128, meta.get("auto_cpu", False))
     require(len(updates) == (seconds + meta["interval"] - 1) // meta["interval"],
             "wrong checkpoint count")
     prev = {"elapsed_ns": 0, "rounds": 0}
@@ -153,6 +188,7 @@ def verify(path, require_day=False):
     return dict(revision=meta["revision"], passed=True, full_day=seconds == DAY,
                 seconds=round(end["elapsed_ns"] / 1e9, 4), checkpoints=len(updates),
                 cpu_requests=end["rounds"], gpu_requests=end["rounds"] * 2,
+                auto_cpu_requests=end.get("auto_cpu_requests", 0), auto_checked=end.get("auto_checked", 0),
                 replay_requests=end["rounds"] if replay else 0,
                 dense128_requests=packed_requests("dense128"),
                 residual128_requests=packed_requests("residual128"),
@@ -177,7 +213,7 @@ def run(args):
         digest = hashlib.sha256(worker.read_bytes()).hexdigest()
         record(dict(event="start", seconds=seconds, interval=interval, revision=revision,
                     worker_sha256=digest, os=platform.platform(), replay=True, dense128=True, residual128=True,
-                    rss_limit=RSS_LIMIT, growth_limit=RSS_GROWTH))
+                    auto_cpu=True, rss_limit=RSS_LIMIT, growth_limit=RSS_GROWTH))
         first = time.monotonic_ns()
         flags = subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
         with subprocess.Popen([worker, str(seconds), str(interval)], stdout=subprocess.PIPE,
@@ -202,7 +238,7 @@ def run(args):
                     record(row)
                     require(end is None, "data after completion")
                     if ready is None:
-                        check_setup(row, seconds, interval, replay=True, dense128=True, residual128=True)
+                        check_setup(row, seconds, interval, replay=True, dense128=True, residual128=True, auto_cpu=True)
                         ready = row
                     elif row["event"] == "progress":
                         check_progress(row, ready, prev)

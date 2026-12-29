@@ -103,6 +103,7 @@ pub fn build(b: *std.Build) void {
         .{ .source = "src/stress.zig", .name = "stress", .step = "stress", .help = "Run checked CPU and concurrent GPU requests for a duration", .gpu = true },
         .{ .source = "src/qualify.zig", .name = "qualify", .step = "qualify", .help = "Measure roadmap workloads and direct cuBLASLt controls", .gpu = true },
         .{ .source = "src/replay_pairs.zig", .name = "replay-pairs", .step = "replay-pairs", .help = "Compare alternating CUDA graph and ordinary dispatch blocks", .gpu = true },
+        .{ .source = "src/auto_pairs.zig", .name = "auto-pairs", .step = "auto-pairs", .help = "Compare cached CPU dispatch with full and compact weights", .gpu = true },
         .{ .source = "src/recovery.zig", .name = "recovery", .step = "recovery", .help = "Check a worker during simulated device loss or recovery", .gpu = true },
         .{ .source = "src/cuda_demo.zig", .name = "cuda-demo", .step = "cuda-run", .help = "Run the two-layer CUDA example", .gpu = true },
         .{ .source = "src/cuda_bench.zig", .name = "cuda-bench", .step = "cuda-bench", .help = "Time CPU and CUDA execution", .gpu = true },

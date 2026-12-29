@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
 try:
+    import check_streak
     import qualify
 finally:
     sys.path.pop(0)
@@ -357,6 +358,62 @@ class Matrix(unittest.TestCase):
                 row["decision"]["cpu_packed_bytes"] = invalid
                 with self.assertRaisesRegex(ValueError, "packed CPU"):
                     qualify.validate_case(row, case, 0)
+
+    def test_compact_cpu_panel_limits_and_legacy_sizes(self):
+        for k, n in ((128, 128), (512, 512), (512, 1024)):
+            decision = dict(cpu_compact=True, cpu_packed_bytes=2*k*n)
+            qualify.validate_cpu_weights(decision, k, n)
+            for changes in (dict(cpu_compact=1), dict(cpu_compact=False), dict(cpu_packed_bytes=0),
+                            dict(cpu_packed_bytes=4*k*n), dict(cpu_packed_bytes=float(2*k*n))):
+                with self.subTest(k=k, n=n, changes=changes), self.assertRaises(ValueError):
+                    qualify.validate_cpu_weights(decision | changes, k, n)
+            with self.assertRaises(ValueError):
+                qualify.validate_cpu_weights(dict(cpu_packed_bytes=2*k*n), k, n)
+        for k, n in ((127, 128), (513, 1024), (2048, 2048)):
+            with self.subTest(k=k, n=n), self.assertRaises(ValueError):
+                qualify.validate_cpu_weights(dict(cpu_compact=True, cpu_packed_bytes=2*k*n), k, n)
+        for flag in (True, False):
+            with self.assertRaises(ValueError):
+                qualify.validate_cpu_weights(dict(cpu_compact=flag), 128, 128)
+
+    def test_compact_evidence_must_match_workers_and_matrices(self):
+        data = self.width_matrix()
+        meta = data["metadata"]
+        meta.update(revision="a"*40, os="Windows", processor="test", gpus=["test"], build=qualify.BUILD)
+        for run in data["runs"]:
+            for row in run["rows"]:
+                row["gpu"] = dict(device=0, major=12, minor=0, driver=1, runtime=1, cublas_lt=1)
+        old = check_streak.environment(data)
+        meta["compact_weights"] = True
+        for enabled in (False, True):
+            for run in data["runs"]:
+                for row in run["rows"]:
+                    c = row["case"]
+                    if c["kind"] == "sweep":
+                        k = c["k"]
+                        compact = enabled and k <= 512
+                        size = (2 if compact else 4) * k * k if k <= 512 else 0
+                        row["decision"].update(cpu_compact=compact, cpu_packed_bytes=size)
+            with redirect_stdout(StringIO()):
+                self.assertTrue(qualify.summarize(data, release=True))
+            current = check_streak.environment(data)
+            self.assertNotEqual(old, current)
+            old = current
+        decision = data["runs"][0]["rows"][2]["decision"]  # 1 x 128
+        decision.update(cpu_compact=False, cpu_packed_bytes=0)
+        self.assertNotEqual(old, check_streak.environment(data))
+        with self.assertRaisesRegex(ValueError, "between workers"):
+            qualify.summarize(data)
+        del decision["cpu_compact"]
+        with self.assertRaisesRegex(ValueError, "compact CPU weight records"):
+            qualify.summarize(data)
+        for invalid in (1, False, None):
+            meta["compact_weights"] = invalid
+            with self.assertRaisesRegex(ValueError, "compact_weights metadata"):
+                qualify.summarize(data)
+        del meta["compact_weights"]
+        with self.assertRaisesRegex(ValueError, "compact CPU weight records"):
+            qualify.summarize(data)
 
     def test_transfer_medians_and_staging_budget(self):
         for index in (2, 16):

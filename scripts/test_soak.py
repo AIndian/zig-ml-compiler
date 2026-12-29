@@ -35,6 +35,8 @@ class Evidence(unittest.TestCase):
         result = self.verify(sample())
         self.assertFalse(result["full_day"])
         self.assertEqual(result["gpu_requests"], 30)
+        self.assertEqual(result["auto_cpu_requests"], 0)
+        self.assertEqual(result["auto_checked"], 0)
         with self.assertRaises(ValueError):
             self.verify(sample(), day=True)
 
@@ -104,6 +106,61 @@ class Evidence(unittest.TestCase):
         del rows[0]["residual128"]
         rows[1]["dense128"][2] = False
         with self.assertRaisesRegex(ValueError, "unexpected residual128 metadata"):
+            self.verify(rows)
+
+    def auto_sample(self):
+        rows = self.packed_sample()
+        rows[0].update(residual128=True, auto_cpu=True)
+        rows[1]["dense128"][2] = True
+        rows[1]["residual128"] = [False, False, True] + [False]*5
+        rows[1]["auto_cases"] = [
+            dict(m=m, k=w, n=w, decision=dict(device="cpu", reason="measured", cache_hit=False,
+                                             pinned_bytes=0, cpu_ns=10, cuda_ns=20,
+                                             cpu_compact=compact, cpu_packed_bytes=size))
+            for m, w, compact, size in [(1, 512, True, 524288), (64, 128, False, 65536)]
+        ]
+        for row in rows[2:5]:
+            cycles = row["rounds"] // 8
+            row.update(auto_cpu_requests=2*cycles, auto_checked=8704*cycles)
+        return rows
+
+    def test_auto_cpu_counts_separate_from_explicit_work(self):
+        result = self.verify(self.auto_sample())
+        self.assertEqual(result["cpu_requests"], 24)
+        self.assertEqual(result["gpu_requests"], 48)
+        self.assertEqual(result["auto_cpu_requests"], 6)
+        self.assertEqual(result["auto_checked"], 26112)
+        for index in (2, 3, 4):
+            for key in ("auto_cpu_requests", "auto_checked"):
+                rows = self.auto_sample()
+                rows[index][key] -= 1
+                with self.subTest(index=index, key=key), self.assertRaisesRegex(ValueError, "auto CPU counts"):
+                    self.verify(rows)
+                del rows[index][key]
+                with self.assertRaisesRegex(ValueError, "auto CPU counts"):
+                    self.verify(rows)
+
+    def test_auto_cpu_requires_both_measured_packed_models(self):
+        for index in (0, 1):
+            for key, value in (("device", "cuda"), ("reason", "unavailable"), ("cache_hit", True),
+                               ("pinned_bytes", 1), ("cpu_ns", 21), ("cpu_compact", 1),
+                               ("cpu_packed_bytes", 0), ("cpu_packed_bytes", 128)):
+                rows = self.auto_sample()
+                rows[1]["auto_cases"][index]["decision"][key] = value
+                with self.subTest(index=index, key=key), self.assertRaises(ValueError):
+                    self.verify(rows)
+        rows = self.auto_sample()
+        rows[1]["auto_cases"].reverse()
+        with self.assertRaisesRegex(ValueError, "auto CPU model"):
+            self.verify(rows)
+        rows[1]["auto_cases"].pop()
+        with self.assertRaisesRegex(ValueError, "auto CPU coverage"):
+            self.verify(rows)
+        del rows[0]["auto_cpu"]
+        with self.assertRaisesRegex(ValueError, "unexpected auto CPU metadata"):
+            self.verify(rows)
+        rows[0]["auto_cpu"] = 1
+        with self.assertRaisesRegex(ValueError, "invalid auto CPU metadata"):
             self.verify(rows)
 
     def test_integrity(self):

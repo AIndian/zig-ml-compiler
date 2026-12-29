@@ -3,6 +3,7 @@
 //! Cache entries are local to one compiled model type and CUDA configuration.
 const std = @import("std");
 const cuda = @import("../cuda.zig");
+const cpu_layout = @import("../cpu_panels.zig");
 const ctx = @import("context.zig");
 const clock = std.Io.Clock.awake;
 
@@ -14,6 +15,8 @@ pub const Options = struct {
     pinned_limit: usize = 1024 * 1024,
     /// Limit the CPU copy of weights in panel order. Zero keeps row-major weights.
     cpu_pack_limit: usize = 1024 * 1024,
+    /// Allow lossless half-size storage of eligible prepared CPU weights.
+    compact_weights: bool = true,
     /// Reuse a request-local CUDA graph when graph functions are available.
     replay: bool = true,
     /// Match explicit preparation's 128-wide FP32 kernel policy.
@@ -42,6 +45,8 @@ pub const Decision = struct {
     pinned_bytes: usize = 0,
     /// Host bytes used to prepare the CPU candidate, even when CUDA wins.
     cpu_packed_bytes: usize = 0,
+    /// The CPU candidate used lossless binary16 storage, with FP32 math.
+    cpu_compact: bool = false,
     /// Whether the CUDA candidate used graph dispatch during calibration.
     replay: bool = false,
     /// True only when the GPU candidate actually used the packed kernel.
@@ -63,9 +68,10 @@ pub fn Auto(comptime Model: type) type {
         const Output = [Model.output_len]f32;
         const Scratch = [Model.scratch_len]f32;
         const Staging = struct { input: Input, output: Output };
-        const Panels = @import("../cpu_panels.zig").Panels(Model);
+        const Panels = cpu_layout.Panels(Model);
+        const Compact = if (cpu_layout.native_compact) cpu_layout.CompactPanels(Model) else void;
         const Path = enum { cpu, direct, pinned };
-        const Key = struct { info: ctx.Info, options: Options, replay: bool };
+        const Key = struct { info: ctx.Info, options: Options, replay: bool, compact: bool };
         pub const Cache = struct {
             pub const compiled_model = Model;
             key: ?Key = null,
@@ -84,14 +90,21 @@ pub fn Auto(comptime Model: type) type {
         request: ?Request = null,
         staging: ?*Staging = null,
         panels: ?*Panels = null,
+        compact: ?*Compact = null,
+        panel_allocator: std.mem.Allocator = std.heap.page_allocator,
         initialized: bool = false,
 
         /// Initialize in place: request references this object's model and
         /// diagnostic. Keep this address, the API and the weights stable.
         /// Without an input, only a matching cache entry may select CUDA.
         pub fn init(self: *Self, io: std.Io, api: ?*const cuda.Api, params: *const Params, sample: ?*const Input, cache: *Cache, options: Options) !void {
+            return self.initWithAllocator(io, api, params, sample, cache, options, std.heap.page_allocator);
+        }
+
+        /// The allocator owns only persistent CPU panels and must outlive deinit.
+        pub fn initWithAllocator(self: *Self, io: std.Io, api: ?*const cuda.Api, params: *const Params, sample: ?*const Input, cache: *Cache, options: Options, allocator: std.mem.Allocator) !void {
             if (self.initialized) return error.AlreadyPrepared;
-            self.* = .{ .params = params, .initialized = true };
+            self.* = .{ .params = params, .initialized = true, .panel_allocator = allocator };
             const driver = api orelse {
                 self.decision.reason = .unavailable;
                 return;
@@ -107,16 +120,22 @@ pub fn Auto(comptime Model: type) type {
         fn select(self: *Self, io: std.Io, api: *const cuda.Api, sample: ?*const Input, cache: *Cache, options: Options) !void {
             const d = &self.diagnostic;
             const info = try cuda.probe(api, d);
-            const key: Key = .{ .info = info, .options = options, .replay = options.replay and api.graphs != null };
+            // Cached calibration is specific to the actual weight format.
+            // Different caller weights can require a full-size CPU panel.
+            const compact = Compact != void and options.compact_weights and
+                @sizeOf(Compact) <= options.cpu_pack_limit and Compact.canPack(self.params);
+            const key: Key = .{ .info = info, .options = options, .replay = options.replay and api.graphs != null, .compact = compact };
             const hit = cache.key != null and std.meta.eql(cache.key.?, key);
             if (!hit) cache.clear();
             if (!hit and sample == null) return;
             // Only the timings are cached. Repack the current caller's
             // immutable weights on a CPU hit, and skip all packing on a GPU hit.
-            if (Panels != void and @sizeOf(Panels) <= options.cpu_pack_limit and
-                (!hit or cache.decision.device == .cpu))
-            {
-                self.panels = try Panels.create(std.heap.page_allocator, self.params);
+            if (!hit or cache.decision.device == .cpu) {
+                if (Compact != void and compact) {
+                    self.compact = try Compact.create(self.panel_allocator, self.params);
+                } else if (Panels != void and @sizeOf(Panels) <= options.cpu_pack_limit) {
+                    self.panels = try Panels.create(self.panel_allocator, self.params);
+                }
             }
             if (hit and cache.decision.device == .cpu) {
                 self.decision = cache.decision;
@@ -173,6 +192,10 @@ pub fn Auto(comptime Model: type) type {
             }
             if (self.decision.reason == .measured and self.panels != null)
                 self.decision.cpu_packed_bytes = @sizeOf(Panels);
+            if (self.decision.reason == .measured and self.compact != null) {
+                self.decision.cpu_compact = true;
+                self.decision.cpu_packed_bytes = @sizeOf(Compact);
+            }
             if (self.decision.cpu_packed_bytes == 0 or self.decision.device != .cpu)
                 self.freePanels();
             if (self.decision.reason == .measured and self.staging != null)
@@ -196,6 +219,9 @@ pub fn Auto(comptime Model: type) type {
         }
 
         inline fn runCpu(self: *Self, input: *const Input, scratch: *Scratch, output: *Output) void {
+            if (Compact != void) {
+                if (self.compact) |panels| return panels.run(input, self.params, output);
+            }
             if (Panels != void) {
                 if (self.panels) |panels| return panels.run(input, self.params, output);
             }
@@ -226,7 +252,7 @@ pub fn Auto(comptime Model: type) type {
             defer if (staged) |p| alloc.destroy(p);
 
             // The CPU oracle must remain independent of the packed layout.
-            if (self.panels != null) {
+            if (self.panels != null or self.compact != null) {
                 Model.run(sample, self.params, scratch, expected);
                 self.runCpu(sample, scratch, output);
                 if (!std.mem.eql(f32, expected, output)) return .{ .reason = .invalid_output };
@@ -355,8 +381,12 @@ pub fn Auto(comptime Model: type) type {
 
         fn freePanels(self: *Self) void {
             if (Panels != void) {
-                if (self.panels) |panels| std.heap.page_allocator.destroy(panels);
+                if (self.panels) |panels| self.panel_allocator.destroy(panels);
                 self.panels = null;
+            }
+            if (Compact != void) {
+                if (self.compact) |panels| self.panel_allocator.destroy(panels);
+                self.compact = null;
             }
         }
 

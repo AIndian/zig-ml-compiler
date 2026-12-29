@@ -59,6 +59,54 @@ test "CPU panels respect the budget and cache only the choice, never old weights
     try expect(output[0] == 19 and output[1] == 15);
 }
 
+test "automatic CPU dispatch keys cached decisions on lossless storage and accounts for its actual size" {
+    const Layer = ml.compile(.{ .rows = 4, .cols = 128 }, &.{
+        .{ .matmul = .{ .rows = 128, .cols = 128 } }, .{ .bias = 128 }, .relu,
+    });
+    const Auto = cuda.Auto(Layer);
+    if (comptime @FieldType(Auto, "compact") == ?*void) return error.SkipZigTest;
+    const bytes = 2 * 128 * 128;
+    const io = std.testing.io;
+    var api = try cuda.Api.open();
+    defer api.close();
+    var cache: Auto.Cache = .{};
+    var runner: Auto = .{};
+    defer runner.deinit();
+    const input: [Layer.input_len]f32 = @splat(2);
+    var weights: [Layer.param_len]f32 = @splat(1);
+    var scratch: [Layer.scratch_len]f32 = undefined;
+    var output: [Layer.output_len]f32 = undefined;
+    const options: cuda.AutoOptions = .{ .cpu_pack_limit = bytes, .confirmation_ns = 0 };
+    try runner.initWithAllocator(io, &api, &weights, &input, &cache, options, std.testing.allocator);
+    try expect(runner.decision.reason == .measured and runner.decision.cpu_compact);
+    try expect(runner.decision.cpu_packed_bytes == bytes and runner.panels == null);
+    try expect((runner.compact != null) == (runner.decision.device == .cpu));
+    runner.deinit();
+    cache.decision.device = .cpu;
+    weights[0] = 3;
+    try runner.initWithAllocator(io, &api, &weights, null, &cache, options, std.testing.allocator);
+    try expect(runner.decision.cache_hit and runner.compact != null);
+    try runner.run(&input, &scratch, &output);
+    try expect(output[0] == 261 and output[1] == 257);
+    runner.deinit();
+    weights[0] = 0.1;
+    try runner.init(io, &api, &weights, null, &cache, options);
+    try expect(cache.key == null and !runner.decision.cache_hit and runner.compact == null);
+    runner.deinit();
+    try runner.initWithAllocator(io, &api, &weights, &input, &cache, .{ .cpu_pack_limit = 2 * bytes, .confirmation_ns = 0 }, std.testing.allocator);
+    try expect(!runner.decision.cpu_compact and runner.decision.cpu_packed_bytes == 2 * bytes);
+    runner.deinit();
+    weights[0] = 1;
+    for ([_]cuda.AutoOptions{
+        .{ .cpu_pack_limit = bytes, .compact_weights = false, .confirmation_ns = 0 },
+        .{ .cpu_pack_limit = bytes - 1, .confirmation_ns = 0 },
+    }) |limited| {
+        try runner.init(io, &api, &weights, &input, &cache, limited);
+        try expect(runner.decision.reason == .measured and runner.decision.cpu_packed_bytes == 0);
+        runner.deinit();
+    }
+}
+
 test "calibration rejects a bad intermediate block before it can be hidden by later predictions" {
     const Fault = struct {
         threadlocal var original: *const cuda.Api = undefined;

@@ -126,6 +126,81 @@ test "prepared CPU panels preserve feature order, parameter offsets and fused op
     }
 }
 
+test "compact panels require exact normal binary16 weights or signed zeros, excluding the bias" {
+    const Model = compile(.{ .rows = 4, .cols = 128 }, &.{
+        .{ .matmul = .{ .rows = 128, .cols = 128 } }, .{ .bias = 128 },
+    });
+    const P = @import("cpu_panels.zig").CompactPanels(Model);
+    var params: [Model.param_len]f32 = @splat(-0.0);
+    params[0] = 0x1p-14;
+    params[128 * 128 - 1] = -65504;
+    params[128 * 128] = 0.1;
+    try std.testing.expect(P.canPack(&params));
+    for ([_]f32{ 0x1p-24, -0x1.ff8p-15, 65536, 0x1.000002p0, -0.1, std.math.inf(f32), std.math.nan(f32) }) |v| {
+        params[128 * 128 - 1] = v;
+        try std.testing.expect(!P.canPack(&params));
+    }
+}
+
+test "compact panels check the last input lane even for incomplete vector groups" {
+    const Model = compile(.{ .rows = 1, .cols = 144 }, &.{
+        .{ .matmul = .{ .rows = 144, .cols = 128 } },
+    });
+    const P = @import("cpu_panels.zig").CompactPanels(Model);
+    if (P == void) return;
+    var weights: [Model.param_len]f32 = @splat(0);
+    weights[0] = -1.5;
+    weights[143 * 128] = 1.5;
+    const panel = try P.create(std.testing.allocator, &weights);
+    defer std.testing.allocator.destroy(panel);
+    var inputs: [Model.input_len]f32 = @splat(1);
+    inputs[143] = 0x1.000002p0;
+    var actual: [Model.output_len]f32 = undefined;
+    panel.run(&inputs, &weights, &actual);
+    try std.testing.expectEqual(@as(f32, 0x1p-22), actual[0]);
+}
+
+test "compact panels match FP32 on both dispatch shapes and recheck inputs before fusing" {
+    const allocator = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(0x4512);
+    inline for (.{ 1, 64 }, .{ 512, 128 }) |m, n| {
+        const Model = compile(.{ .rows = m, .cols = n }, &.{
+            .{ .matmul = .{ .rows = n, .cols = n } }, .{ .bias = n }, .relu,
+        });
+        const P = @import("cpu_panels.zig").CompactPanels(Model);
+        try std.testing.expectEqual(2 * n * n, @sizeOf(P));
+        const weights = try allocator.create([Model.param_len]f32);
+        defer allocator.destroy(weights);
+        for (weights, 0..) |*v, i| v.* = (@as(f32, @floatFromInt(i % 29)) - 14) / 64;
+        weights[0] = -1.5;
+        weights[n] = 1.5;
+        weights[n * n] = 0;
+        const panel = try P.create(allocator, weights);
+        defer allocator.destroy(panel);
+        var inputs: [Model.input_len]f32 = undefined;
+        var scratch: [Model.scratch_len]f32 = undefined;
+        var reference: [Model.output_len]f32 = undefined;
+        var actual: [Model.output_len]f32 = undefined;
+        for (0..4) |iteration| {
+            for (&inputs, 0..) |*v, i| v.* = if (iteration == 2)
+                rng.random().float(f32) - 0.5
+            else
+                (@as(f32, @floatFromInt(i % 17)) - 8) / 16;
+            if (iteration == 1) {
+                // The second multiply rounds up before cancellation. A fused
+                // operation would give 1.5 * 2^-23 instead of 2^-22.
+                @memset(inputs[m * n - n ..], 0);
+                inputs[m * n - n] = 1;
+                inputs[m * n - n + 1] = 0x1.000002p0;
+            }
+            Model.run(&inputs, weights, &scratch, &reference);
+            panel.run(&inputs, weights, &actual);
+            try std.testing.expectEqualSlices(f32, &reference, &actual);
+            if (iteration == 1) try std.testing.expectEqual(@as(f32, 0x1p-22), actual[m * n - n]);
+        }
+    }
+}
+
 test "CPU panels leave partial tiles and exported inputs on the ordinary path" {
     const Panels = @import("cpu_panels.zig").Panels;
     inline for (.{ 3, 4, 8 }, .{ 256, 255, 256 }) |m, n| {
