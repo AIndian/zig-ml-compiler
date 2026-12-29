@@ -1,5 +1,7 @@
 # Width-128 host and resident latency
 
+The [next qualification report](AUTO95.md) checks the two automatic p95 regressions identified here and tracks the full-day validation.
+
 December 27–28, 2026 · [Measured source](https://github.com/AIndian/zig-ml-compiler/tree/0a754552c8eda623d07c3285078e4427e16a830c) · [Previous build](TAIL99.md) · [Qualification procedure](../docs/QUALIFICATION.md#performance-qualification)
 
 **Both width-128 regressions cleared the roadmap check.** The last four runs met both original latency limits. Automatic dispatch passed five consecutive times under normal scheduling after an initial **69/75**. All 15 shape medians and both GPU throughput checks passed in every run. Production release remains on hold pending investigation of [two automatic dispatch regressions](#regression-review) and final release testing.

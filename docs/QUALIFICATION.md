@@ -1,6 +1,6 @@
 # Qualifying a Zig ML build
 
-A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [width-128 report](../benchmarks/NARROW.md) measures mapped host output and packed resident execution. The [previous report](../benchmarks/TAIL99.md) checks individual worker p95 and pooled p99. The [event submission report](../benchmarks/EVENTS.md) compares 256 × 2048 resident latency with the [split-K measurements](../benchmarks/RESIDENT.md). The [earlier matrix](../benchmarks/MATRIX.md) describes the diagnostic runs. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
+A release candidate must pass correctness, memory, recovery, deployment and performance checks on each configuration it claims to support. The [automatic dispatch report](../benchmarks/AUTO95.md) checks two CPU latency regressions. The [width-128 report](../benchmarks/NARROW.md) measures mapped host output and packed resident execution. The [previous report](../benchmarks/TAIL99.md) checks individual worker p95 and pooled p99. The [event submission report](../benchmarks/EVENTS.md) compares 256 × 2048 resident latency with the [split-K measurements](../benchmarks/RESIDENT.md). The [earlier matrix](../benchmarks/MATRIX.md) describes the diagnostic runs. The [first development report](../benchmarks/V10.md) covers the full-day run and the v0.5 and OxCaml comparisons. The [roadmap](../ROADMAP.md#measurement-and-release-criteria) defines the performance thresholds. Keep development packages separate from production releases.
 
 ## Tested configurations
 
@@ -35,6 +35,8 @@ python -B scripts/soak.py smoke.jsonl --verify
 
 Use `py -3.13` or `python3` in place of `python` as appropriate. On Windows, also run `compute-sanitizer --tool memcheck --leak-check full --error-exitcode 77 ./zig-out/bin/stress.exe 3 1`. The arguments select three seconds of workload and one second between progress records. Run timed comparisons separately with the machine idle.
 
+For the compact CPU candidate, first run the [performance qualification](#performance-qualification) below and pass the two automatic dispatch targets with `--require-all`. Run the endurance worker separately so it cannot compete with the latency tests.
+
 For the full test reserve a continuous day on AC power. Give the file a new name for each attempt. Use `--worker PATH` if the binary is stored separately. Build from the recorded revision and retain the executable's SHA-256 with the log. A hash identifies a file but cannot prove how it was built.
 
 ```sh
@@ -46,7 +48,7 @@ The supervisor refuses to overwrite a previous run. It records one JSON object p
 
 ## What runs for a day
 
-The [Zig worker](../src/stress.zig) prepares eight constant models and warms each with 20 groups of requests. Dimensions below give rows, reduction width and output columns. Each layer computes `ReLU(XW + b)`. Residual models then add the input back.
+The [Zig worker](../src/stress.zig) prepares eight explicit CPU/CUDA models and warms each with 20 groups of requests. Dimensions below give rows, reduction width and output columns. Each layer computes `ReLU(XW + b)`. Residual models then add the input back.
 
 | Dimensions | Purpose |
 | --- | --- |
@@ -59,6 +61,8 @@ The [Zig worker](../src/stress.zig) prepares eight constant models and warms eac
 
 Each group submits two requests to different CUDA streams with separate page-locked output buffers. The first uses ordinary dispatch. The second replays a request-local graph prepared before warmup. A single host thread runs a third prediction on the CPU, then waits for both CUDA streams, alternating the wait order. The three requests use different inputs from a rotation of four. This tests multiple outstanding requests. It does not require simultaneous kernel execution or exercise concurrent host threads.
 
+After each cycle of eight groups, the worker runs one automatic prediction at 1 × 512 and one at 64 × 128. Each runner calibrates CPU against direct CUDA with staging disabled, must select a prepared CPU panel and must match an independent integer calculation on all four rotating inputs. These two additional predictions test the selected CPU implementation over time. The performance matrices exercise the full selector including staging. The worker retains both panel allocations in the host memory tally and uses the supervisor’s below-normal priority on Windows.
+
 The [supervisor](../scripts/soak.py) requires one verified replay per round on each shape at every checkpoint. New runs fail if replay cannot be initialized. Historical logs with two ordinary streams still verify and report zero replay requests. The worker also reports the kernel selected for each model. The new stress check requires the packed kernel for all three non-residual 128-wide models and the batch-16 residual. The larger residual must still use the general path. The `residual128_requests` total is part of `dense128_requests`. The verifier recognizes earlier eight-model runs without residual fusion and five-model runs without attributing packed kernel coverage to them.
 
 Before each group, the worker fills output buffers with NaNs to catch partial writes. A separate integer calculation builds expected answers once. Inputs use multiples of 1/16, weights and biases use multiples of 1/64, and the dot products fit exactly in binary32. The worker checks **every element** on CPU and GPU. One mismatch fails the run. This workload complements the randomized, cancellation and ONNX validation tests.
@@ -67,6 +71,7 @@ Before each group, the worker fills output buffers with NaNs to catch partial wr
 
 - `start` records the checkout, binary digest, operating system and thresholds. `ready` records the model set, GPU libraries, explicit backend selection, precision, warmed allocations and peak resident memory. No requests may switch backends in this test.
 - `progress` records cumulative counts per shape. Each group adds one CPU call, two GPU calls and `3 × M × N` checked values. Time counters measure CPU inference, CUDA event spans and wall time until all three predictions complete. The stop events are recorded during the waits, so event spans include possible idle time during CPU work and the other stream's wait. Use the separate benchmark for isolated latency.
+- The new `auto_cpu` metadata requires both `auto_cases` with their measured decisions. For each complete cycle, `auto_cpu_requests` increases by two and `auto_checked` by 8,704. The verifier recomputes these counts separately from the eight explicit models and accepts historical runs without crediting them with automatic coverage.
 - The worker allows 128 MiB of tracked host storage and 128 MiB of explicit device allocations. Host storage includes requested heap payload and pinned buffers. Library internals, the stack and the CUDA context are outside that accounting. After warmup it rejects new pinned or device allocations and changes in live heap bytes at checkpoints.
 - The [supervisor](../scripts/soak.py) checks the process high-water mark, the largest physical memory footprint reported by the OS. It uses peak working set on Windows and `VmHWM` on Linux. The ceiling is 1 GiB, with at most 64 MiB growth above the warmed peak. Neither metric measures total GPU memory usage.
 - An eight-shape cycle taking over 30 seconds fails. The supervisor allows the interval plus 90 seconds for a worker message. The daily log needs 1,440 one-minute checkpoints, increasing counts and the same executable digest at exit. `complete` requires zero outstanding tracked bytes and zero fallbacks. A failed worker or watchdog termination blocks qualification.
@@ -75,14 +80,17 @@ Before each group, the worker fills output buffers with NaNs to catch partial wr
 
 Start with `zig build qualify -Dcuda=true -Doptimize=fast -- 0 --smoke` to check the device and all 22 cases. This short run uses two warmups and 50 calls per mode. The evidence collector rejects smoke data.
 
-Use a clean checkout, an idle machine with `nvidia-smi` available and a fresh file for each run. Collect three standard matrices in sequence and verify them together. See the [width-128 report](../benchmarks/NARROW.md) for the measured results.
+Use a clean checkout, an idle machine with `nvidia-smi` available and a fresh file for each run. Collect three standard matrices in sequence and verify them together. See the [dispatch report](../benchmarks/AUTO95.md) for the measured results.
 
 ```sh
 python -B benchmarks/qualify.py matrix-1.json --processes 5
 python -B benchmarks/qualify.py matrix-2.json --processes 5
 python -B benchmarks/qualify.py matrix-3.json --processes 5
 python -B benchmarks/check_streak.py --revision "$(git rev-parse HEAD)" matrix-1.json matrix-2.json matrix-3.json
+python -B benchmarks/auto_tails.py matrix-1.json matrix-2.json matrix-3.json --require-all
 ```
+
+The [automatic p95 check](../benchmarks/auto_tails.py) uses the 95th percentile of 5,000 wall times per shape per run. On the reference machine the limits are 5.28 µs for 1 × 512 and 9.68 µs for 64 × 128. They use the median p95 of the three [pre-regression confirmation runs](../benchmarks/TAIL99.md) plus 10%. `--require-all` requires each target in all three runs as well as all release performance checks. `--enforce` instead applies the roadmap’s three-consecutive-misses rule to each target. New matrices record both `cpu_compact` and panel bytes. The series must use a consistent layout for each shape.
 
 The [collector](../benchmarks/qualify.py) verifies the complete workload and sample counts for each process. Every timing comes from [Zig](../src/qualify.zig). The matrix includes first calls, host and resident requests, queued throughput, automatic dispatch and a direct cuBLASLt control. The largest CPU product receives a single correctness and first-call check per process. The 4,096-square sustained measurements target GPU throughput.
 
