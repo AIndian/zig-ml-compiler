@@ -185,6 +185,15 @@ class Matrix(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     qualify.validate_case(row | invalid, qualify.CASES[i], 0)
 
+    def test_wide_automatic_selection_checks_the_workspace_and_split(self):
+        row = fixture(16)
+        d = row["decision"]
+        d.update(tuned_wide=True, split_parts=4, workspace_bytes=8 << 20)
+        qualify.validate_case(row, qualify.CASES[16], 0)
+        for invalid in (dict(tuned_wide=False), dict(split_parts=5), dict(workspace_bytes=0)):
+            with self.assertRaisesRegex(ValueError, "automatic wide tuning"):
+                qualify.validate_case(row | dict(decision=d | invalid), qualify.CASES[16], 0)
+
     def test_full_queued_replay_checks_ordinary_and_packed_records(self):
         data = self.width_matrix()
         data["metadata"]["queued_width"] = 8

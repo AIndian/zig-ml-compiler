@@ -681,6 +681,65 @@ test "latency tuning compares single calls only within the throughput bound" {
     try same(f32, &answer, &y);
 }
 
+test "automatic wide tuning checks the cached algorithm against new weights and the workspace limit" {
+    const Layer = ml.compile(.{ .rows = 128, .cols = 1024 }, &.{
+        .{ .matmul = .{ .rows = 1024, .cols = 128 } },
+    });
+    const Timer = struct {
+        reads: usize = 0,
+        ns: i96 = 0,
+        fn now(ctx: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const block = self.reads / 30;
+            self.reads += 1;
+            const costs = [_]i96{ 100, 10, 20 };
+            self.ns += costs[(block + block / 3) % 3];
+            return .fromNanoseconds(self.ns);
+        }
+    };
+    var timer: Timer = .{};
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Timer.now;
+    var api = try cuda.Api.open();
+    defer api.close();
+    const Auto = cuda.Auto(Layer);
+    var cache: Auto.Cache = .{};
+    var runner: Auto = .{};
+    defer runner.deinit();
+    const alloc = std.testing.allocator;
+    const sample = try alloc.create([Layer.input_len]f32);
+    defer alloc.destroy(sample);
+    const w = try alloc.create([Layer.param_len]f32);
+    defer alloc.destroy(w);
+    const y = try alloc.create([Layer.output_len]f32);
+    defer alloc.destroy(y);
+    var scratch: [Layer.scratch_len]f32 = undefined;
+    @memset(sample, 1);
+    @memset(w, 1.0 / 1024.0);
+    const opts: cuda.AutoOptions = .{ .confirmation_ns = 0, .workspace_limit = Layer.output_len * 16 };
+    try runner.init(.{ .userdata = &timer, .vtable = &vtable }, &api, w, sample, &cache, opts);
+    try expect(runner.decision.tuned_wide and cache.selection != null and runner.decision.useStaging());
+    try expect(runner.decision.workspace_bytes <= opts.workspace_limit);
+    const selected = runner.gpu.?.products[0].algorithm;
+    runner.deinit();
+    @memset(w, 2.0 / 1024.0);
+    try runner.init(std.testing.io, &api, w, null, &cache, opts);
+    try expect(runner.decision.cache_hit and runner.decision.tuned_wide);
+    try expect(std.meta.eql(selected, runner.gpu.?.products[0].algorithm));
+    try runner.run(sample, &scratch, y);
+    for (y) |v| try expect(v == 2);
+    runner.deinit();
+    var stale = cache;
+    stale.decision.workspace_bytes += 1;
+    try runner.init(std.testing.io, &api, w, null, &stale, opts);
+    try expect(stale.key == null and runner.cause.? == error.CachedKernelUnavailable and runner.decision.device == .cpu);
+    runner.deinit();
+    var disabled = opts;
+    disabled.tune_wide = false;
+    try runner.init(std.testing.io, &api, w, null, &cache, disabled);
+    try expect(!runner.decision.cache_hit and cache.key == null);
+}
+
 test "latency tuning probes split K within budget and replays correct FP32 results on every fallback" {
     const width = 2048;
     const Layer = ml.compile(.{ .rows = 256, .cols = width }, &.{

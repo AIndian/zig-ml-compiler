@@ -5,6 +5,8 @@ const std = @import("std");
 const cuda = @import("../cuda.zig");
 const cpu_layout = @import("../cpu_panels.zig");
 const ctx = @import("context.zig");
+const abi = @import("abi.zig");
+const tune = @import("tune.zig");
 const clock = std.Io.Clock.awake;
 
 pub const Options = struct {
@@ -15,6 +17,8 @@ pub const Options = struct {
     pinned_limit: usize = 4 * 1024 * 1024,
     /// Allow mapped copy kernels for replay when both buffers fit.
     kernel_transfers: bool = true,
+    /// Tune single wide FP32 products with enough workspace for split K.
+    tune_wide: bool = true,
     /// Limit the CPU copy of weights in panel order. Zero keeps row-major weights.
     cpu_pack_limit: usize = 1024 * 1024,
     /// Allow lossless half-size storage of eligible prepared CPU weights.
@@ -45,6 +49,9 @@ pub const Decision = struct {
     staged_samples: usize = 0,
     /// Three interleaved windows when both GPU routes compete.
     paired_transfers: bool = false,
+    /// The library algorithm was measured and retained with this choice.
+    tuned_wide: bool = false,
+    split_parts: u8 = 0,
     /// Host bytes used to measure the CUDA candidate, even if CPU won.
     pinned_bytes: usize = 0,
     /// The staged calibration used a pair of mapped copy kernels.
@@ -77,11 +84,19 @@ pub fn Auto(comptime Model: type) type {
         const Panels = cpu_layout.Panels(Model);
         const Compact = if (cpu_layout.native_compact) cpu_layout.CompactPanels(Model) else void;
         const Path = enum { cpu, direct, pinned };
-        const Key = struct { info: ctx.Info, options: Options, replay: bool, compact: bool, mapping: bool, external_events: bool };
+        const Key = struct { info: ctx.Info, options: Options, replay: bool, compact: bool, mapping: bool, external_events: bool, split_k: bool };
+        const single_product = Model.plan.kernel_count == 1 and Model.plan.steps[0].kind == .matmul and
+            Model.plan.steps[0].lhs == 0 and Model.plan.slots[Model.plan.steps[0].result].place == .output;
+        const Selection = struct {
+            algo: abi.Algo,
+            id: c_int,
+            fused: bool,
+        };
         pub const Cache = struct {
             pub const compiled_model = Model;
             key: ?Key = null,
             decision: Decision = .{},
+            selection: ?Selection = null,
 
             pub fn clear(self: *Cache) void {
                 self.* = .{};
@@ -123,6 +138,25 @@ pub fn Auto(comptime Model: type) type {
             };
         }
 
+        fn restoreAlgorithm(self: *Self, api: *const cuda.Api, cache: *const Cache, limit: usize) !void {
+            const gpu = &self.gpu.?;
+            const g = &gpu.products[0];
+            const selected = cache.selection orelse return error.CachedKernelUnavailable;
+            const ext = api.split_k orelse return error.CachedKernelUnavailable;
+            if (g.fused != selected.fused) return error.CachedKernelUnavailable;
+            // Rebuilt descriptors point at the current caller's weights. Only
+            // reuse the algorithm after checking them against the library.
+            var check: abi.Heuristic = undefined;
+            self.diagnostic.operation = "cublasLtMatmulAlgoCheck";
+            try self.diagnostic.lt(ext.cublasLtMatmulAlgoCheck(gpu.lt, g.op, g.w, g.x, g.y, g.y, &selected.algo, &check));
+            if (check.state != 0 or check.workspaceSize > limit or check.workspaceSize != cache.decision.workspace_bytes)
+                return error.CachedKernelUnavailable;
+            g.algorithm = selected.algo;
+            g.algorithm_id = selected.id;
+            g.workspace = check.workspaceSize;
+            gpu.workspace_bytes = g.workspace;
+        }
+
         fn select(self: *Self, io: std.Io, api: *const cuda.Api, sample: ?*const Input, cache: *Cache, options: Options) !void {
             const d = &self.diagnostic;
             const info = try cuda.probe(api, d);
@@ -137,11 +171,12 @@ pub fn Auto(comptime Model: type) type {
                 .compact = compact,
                 .mapping = api.mapping != null,
                 .external_events = api.graphs != null and api.graphs.?.cudaEventRecordWithFlags != null,
+                .split_k = api.split_k != null,
             };
             const hit = cache.key != null and std.meta.eql(cache.key.?, key);
             if (!hit) cache.clear();
             if (!hit and sample == null) return;
-            // Only the timings are cached. Repack the current caller's
+            // No weights are cached. Repack the current caller's
             // immutable weights on a CPU hit, and skip all packing on a GPU hit.
             if (!hit or cache.decision.device == .cpu) {
                 if (Compact != void and compact) {
@@ -167,8 +202,13 @@ pub fn Auto(comptime Model: type) type {
             const limit = @min(options.workspace_limit, options.device_limit - @as(usize, @intCast(base)));
             if (base + limit > free) return error.DeviceOutOfMemory;
 
+            // Tuning allocates one input, one output and the bounded workspace
+            // before the request exists. Restrict it to one full product.
+            const wide = single_product and !hit and options.tune_wide and key.split_k and
+                tune.canSplit(Model.plan.tensors[0].shape.rows, Model.plan.tensors[0].shape.cols, Model.plan.tensors[Model.plan.steps[0].result].shape.cols, limit, 4);
             self.gpu = try cuda.prepare(api, Model.plan, self.params, .{
                 .workspace_limit = limit,
+                .tune_latency = wide,
                 .dense128 = options.dense128 and (!hit or cache.decision.dense128),
                 .residual128 = options.residual128,
             }, d);
@@ -177,6 +217,12 @@ pub fn Auto(comptime Model: type) type {
             if (hit and cache.decision.dense128 != self.gpu.?.usesDense128()) {
                 cache.clear();
                 return error.CachedKernelUnavailable;
+            }
+            if (single_product and hit and cache.decision.tuned_wide) {
+                self.restoreAlgorithm(api, cache, limit) catch |err| {
+                    cache.clear();
+                    return err;
+                };
             }
             self.request = try self.gpu.?.request(d);
             if (key.replay) try self.request.?.enableReplay();
@@ -229,6 +275,15 @@ pub fn Auto(comptime Model: type) type {
                 self.decision.pinned_bytes = @sizeOf(Staging);
                 self.decision.kernel_transfers = self.request.?.staged_graph != null;
             }
+            var selection: ?Selection = null;
+            if (single_product and wide and self.decision.reason == .measured) {
+                const g = &self.gpu.?.products[0];
+                const t = g.tuning;
+                self.decision.tuned_wide = true;
+                self.decision.split_parts = if (t.split_k_five_index == t.selected) 5 else if (t.split_k_index == t.selected) 4 else 0;
+                if (self.decision.device == .cuda)
+                    selection = .{ .algo = g.algorithm, .id = g.algorithm_id, .fused = g.fused };
+            }
             if (self.decision.device == .cpu) {
                 self.releaseCuda();
             } else if (!self.decision.useStaging()) {
@@ -237,7 +292,7 @@ pub fn Auto(comptime Model: type) type {
                 self.freeStaging();
             }
             if (self.decision.reason == .measured)
-                cache.* = .{ .key = key, .decision = self.decision };
+                cache.* = .{ .key = key, .decision = self.decision, .selection = selection };
         }
 
         fn hasStaging(self: *const Self) bool {

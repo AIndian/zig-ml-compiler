@@ -35,12 +35,16 @@ fn supported(d: *ctx.Diagnostic, status: c_int) !bool {
 // For a long contraction with relatively few output tiles, independent
 // partial products expose more parallelism. Keep the descriptor's FP32
 // compute type, bias and activation. cuBLASLt reduces before the epilogue.
+pub fn canSplit(m: usize, k: usize, n: usize, limit: usize, comptime parts: usize) bool {
+    return k >= 1024 and k % 4 == 0 and m % 128 == 0 and n % 128 == 0 and
+        @min(m, n) <= k / 2 and m * n <= limit / (parts * @sizeOf(f32));
+}
+
 fn splitCandidate(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, base: abi.Algo, limit: usize, comptime parts: usize) !?abi.Heuristic {
     const ext = api.split_k orelse return null;
     // K retains four-element alignment. cuBLASLt can handle an uneven
     // final partition when K is not divisible by five. Require AlgoCheck.
-    if (g.half or d.k < 1024 or d.k % 4 != 0 or d.m % 128 != 0 or d.n % 128 != 0 or
-        @min(d.m, d.n) > d.k / 2 or d.m * d.n > limit / (parts * @sizeOf(f32))) return null;
+    if (g.half or !canSplit(d.m, d.k, d.n, limit, parts)) return null;
 
     var algo = base;
     const settings = [_]struct { attr: c_int, value: u32 }{

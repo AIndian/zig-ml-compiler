@@ -260,6 +260,13 @@ def validate_case(row, case, rep, balanced=False):
             require(d["paired_transfers"] is paired and
                     (not paired or all(30 <= d[key] <= 2046 for key in fields[1:])),
                     "invalid paired transfer confirmation")
+        if "tuned_wide" in d or "split_parts" in d:
+            wide = k >= 1024 and k % 4 == 0 and m % 128 == 0 and n % 128 == 0 and min(m, n) <= k // 2 and m * n * 16 <= 8 << 20
+            parts = d.get("split_parts")
+            require(d.get("tuned_wide") is wide and type(parts) is int and parts in (0, 4, 5)
+                    and (not parts or wide) and type(d.get("workspace_bytes")) is int
+                    and m * n * parts * 4 <= d["workspace_bytes"] <= 8 << 20,
+                    "invalid automatic wide tuning")
     latency = row.get("tune_latency", False)
     if "split_k_enabled" in row:
         require(row["split_k_enabled"] is latency, "invalid split-K policy")
@@ -316,7 +323,7 @@ def collect(zig, repetitions, balanced=False):
                 processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced, replay=True,
                 tune_latency=True, latency_windows=3, queued_replay=True, queued_width=8, split_k=True, adaptive_submission=True,
                 tail_tuning=True, width128=True, compact_weights=True, kernel_transfers=True, timed_replay=True,
-                captured_completion=True, packed_queue_width=24,
+                captured_completion=True, packed_queue_width=24, auto_wide=True,
                 gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
@@ -344,6 +351,7 @@ def collect(zig, repetitions, balanced=False):
                     require("timed_replay" in row, "missing timed replay")
                     require("captured_completion" in row, "missing captured completion")
                     if case[0] == "sweep":
+                        require("tuned_wide" in row["decision"], "missing automatic wide tuning")
                         require("cpu_compact" in row["decision"], "missing compact CPU weight flag")
                     if eligible_dense128(case, meta["width128"]):
                         meta.setdefault("dense128", row["dense128"])
@@ -438,6 +446,9 @@ def summarize(data, *, release=False):
         require(meta.get("captured_completion") is True and meta.get("timed_replay") is True
                 and type(meta.get("packed_queue_width")) is int and meta["packed_queue_width"] == 24,
                 "invalid captured completion metadata")
+    if "auto_wide" in meta:
+        require(meta["auto_wide"] is True and meta.get("captured_completion") is True,
+                "invalid automatic wide tuning metadata")
     calls = 0
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
@@ -449,6 +460,9 @@ def summarize(data, *, release=False):
             require(("timed_replay" in row) == ("timed_replay" in meta), "inconsistent timed replay records")
             require(("captured_completion" in row) == ("captured_completion" in meta),
                     "inconsistent captured completion records")
+            if case[0] == "sweep":
+                require(("tuned_wide" in row["decision"]) == ("auto_wide" in meta),
+                        "inconsistent automatic wide tuning records")
             require(("split_k_enabled" in row) == ("split_k" in meta), "inconsistent split-K records")
             require(("submission" in row) == ("adaptive_submission" in meta), "inconsistent submission records")
             require(("tail_tuning" in row) == ("tail_tuning" in meta), "inconsistent tail tuning records")
