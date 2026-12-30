@@ -1,6 +1,6 @@
 # Automatic dispatch latency and endurance
 
-December 28, 2026 · [Measured source](https://github.com/AIndian/zig-ml-compiler/tree/48e5fe589c3319e5513ee342e0bc06c1dae34ab4) · [Previous build](NARROW.md) · [Qualification procedure](../docs/QUALIFICATION.md)
+December 28–29, 2026 · [Measured source](https://github.com/AIndian/zig-ml-compiler/tree/48e5fe589c3319e5513ee342e0bc06c1dae34ab4) · [Previous build](NARROW.md) · [Qualification procedure](../docs/QUALIFICATION.md)
 
 **Both automatic p95 regressions cleared.** All three runs scored **75/75** under normal scheduling. The pooled 1 × 512 p95 fell from 7.20 to **3.90 µs** and 64 × 128 from 11.30 to **7.00 µs**. Each worker met both limits. The full comparison still flags 40 other measurements for review. Keep production release on hold.
 
@@ -161,9 +161,19 @@ The [three-run comparison](compare_tails.py) flags a median more than 5% or p95 
 
 ### Full-day validation
 
-The [worker](../src/stress.zig) began a separate 86,400-second run at 17:26 Mountain time on December 28. The [supervisor](../scripts/soak.py) requires 1,440 one-minute checkpoints and clean teardown. The two new automatic models selected compact CPU panels in addition to the eight explicit CPU and CUDA cases. The run is in progress. The smoke test alone cannot establish endurance.
+**Passed all 1,440 one-minute checkpoints.** The [worker](../src/stress.zig) ran continuously from 17:26 Mountain time on December 28 to 17:26 on December 29. The [supervisor](../scripts/soak.py) measured 86,400.001 seconds of work after warmup. Offline verification of the [complete log](v1.0-auto95-day.jsonl) confirmed the executable digest, per-shape counts, elapsed time, memory bounds and exit code zero.
 
-**Release decision.** Hold production signing pending the endurance result, investigation of the flagged GPU timings on a dedicated machine, final hardware coverage and signing approval.
+| Coverage | Predictions | Output values checked |
+| --- | ---: | ---: |
+| Eight explicit CPU and CUDA models | 1,904,379,048 | 19,091,399,956,200 |
+| Automatic CPU at 1 × 512 and 64 × 128 | 158,698,254 | 690,654,801,408 |
+| **Total** | **2,063,077,302** | **19,782,054,757,608** |
+
+Each explicit round included one CPU request and two outstanding CUDA requests, one using graph replay. This produced 634,793,016 explicit CPU and 1,269,586,032 CUDA predictions. Both automatic models selected lossless CPU panels and each ran 79,349,127 times with four rotating inputs. The [endurance protocol](../docs/QUALIFICATION.md#what-runs-for-a-day) uses a below-normal priority worker on Windows. The separate latency runs used normal scheduling.
+
+There were zero output mismatches, crashes or fallbacks. Tracked host and device memory stayed at 7,102,056 and 5,090,008 bytes respectively through all checkpoints. Peak process working set grew by 425,984 bytes (416 KiB) from warmup to 491,413,504 bytes, within the 64 MiB growth budget. Teardown released every tracked host and device allocation.
+
+**Release decision.** Hold production signing pending investigation of the flagged GPU timings on a dedicated machine, final hardware coverage and signing approval. This run covers FP32 inference on one Windows host and one RTX 5090.
 
 ## Reproduce the measurements
 
@@ -174,4 +184,5 @@ python -B benchmarks/check_streak.py --revision 48e5fe589c3319e5513ee342e0bc06c1
 python -B benchmarks/auto_tails.py benchmarks/v1.0-auto95-1.json benchmarks/v1.0-auto95-2.json benchmarks/v1.0-auto95-3.json --require-all
 python -B benchmarks/auto_pairs.py benchmarks/v1.0-auto95-pairs1.jsonl benchmarks/v1.0-auto95-pairs2.jsonl benchmarks/v1.0-auto95-pairs3.jsonl benchmarks/v1.0-auto95-pairs4.jsonl benchmarks/v1.0-auto95-pairs5.jsonl
 python -B benchmarks/compare_tails.py --before benchmarks/v1.0-narrow-confirm1.json benchmarks/v1.0-narrow-confirm2.json benchmarks/v1.0-narrow-confirm3.json --after benchmarks/v1.0-auto95-1.json benchmarks/v1.0-auto95-2.json benchmarks/v1.0-auto95-3.json
+python -B scripts/soak.py benchmarks/v1.0-auto95-day.jsonl --verify --require-day
 ```

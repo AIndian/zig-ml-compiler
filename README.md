@@ -12,9 +12,11 @@ Automatic p95 fell from 7.2 to **3.9 µs** at 1 × 512 and from 11.3 to
 now store eligible weights in half the space while keeping FP32 arithmetic.
 The paired test showed a clear p95 gain only at 1 × 512.
 
-**Production release is on hold.** The wider comparison flagged 40
-other latency measurements. The [new full-day validation](benchmarks/AUTO95.md#full-day-validation)
-is in progress.
+The [24-hour endurance run](benchmarks/AUTO95.md#full-day-validation)
+passed all 1,440 checkpoints and verified 2.063 billion predictions with
+zero mismatches, fallbacks or outstanding tracked bytes at teardown.
+**Production release is on hold** while 40 other latency measurements
+await investigation on a dedicated system.
 
 The compiler imports fixed-shape ONNX models and exposes a versioned C interface.
 The Zig API also supports measured device selection, cuBLASLt
