@@ -4,6 +4,8 @@ December 28–29, 2026 · [Measured source](https://github.com/AIndian/zig-ml-co
 
 **Both automatic p95 regressions cleared.** All three runs scored **75/75** under normal scheduling. The pooled 1 × 512 p95 fell from 7.20 to **3.90 µs** and 64 × 128 from 11.30 to **7.00 µs**. Each worker met both limits. The full comparison still flags 40 other measurements for review. Keep production release on hold.
 
+The [follow-up latency review](FORTY.md) tracks each of those 40 measurements across four builds and checks for new regressions. The full-day result below applies to the source identified above.
+
 ## What changed
 
 Both shapes chose the CPU in all 30 workers of the [previous six runs](NARROW.md). Each request reads a matrix of constant weights. At 1 × 512, the prepared copy occupied 1 MiB. At 64 × 128 it occupied 64 KiB and the kernel revisited each panel for successive groups of eight rows.
