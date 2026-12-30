@@ -5,6 +5,7 @@ const std = @import("std");
 pub fn poison(req: anytype, output: []f32) !void {
     @memset(output, std.math.nan(f32));
     if (req.mapped_output) |mapped| @memset(mapped.values, std.math.nan(f32));
+    if (req.staged_graph) |staged| @memset(staged.output, std.math.nan(f32));
     try req.diagnostic.runtime(req.api.cudaMemcpyAsync(req.output, output.ptr, output.len * 4, 1, req.stream));
     try req.diagnostic.runtime(req.api.cudaStreamSynchronize(req.stream));
 }

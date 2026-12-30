@@ -162,7 +162,18 @@ def validate_case(row, case, rep, balanced=False):
         mapped = row["mapped_output_bytes"]
         expected = 4 * m * n if kind == "sweep" and m <= 4 and row.get("dense128") else 0
         require("dense128" in row and type(mapped) is int and mapped == expected, "invalid mapped output bytes")
-    if "queued_replay" in row:
+    if "staged_bytes" in row or "registered_bytes" in row:
+        size = 4 * m * (k + n)
+        require(row.get("replay") is True and type(row.get("staged_bytes")) is int
+                and type(row.get("registered_bytes")) is int
+                and row["staged_bytes"] == (size if size <= 4 << 20 and not row.get("mapped_output_bytes") else 0)
+                and row["registered_bytes"] == (size if size > 4 << 20 else 0),
+                "invalid host transfer sizes")
+    if "queued_width" in row:
+        require(row.get("replay") is True and row.get("queued_replay") is True
+                and type(row["queued_width"]) is int and row["queued_width"] == 8,
+                "invalid FP32 queued replay")
+    elif "queued_replay" in row:
         require(row.get("replay") is True and type(row["queued_replay"]) is bool and
                 row["queued_replay"] is row.get("dense128"), "invalid queued replay")
     order = common.rotate(modes(case), rep + CASES.index(case))
@@ -199,6 +210,10 @@ def validate_case(row, case, rep, balanced=False):
                 and d["device"] == ("cuda" if d["cuda_ns"] < d["cpu_ns"] else "cpu"),
                 "missing or inconsistent automatic selection")
         validate_cpu_weights(d, k, n)
+        if "kernel_transfers" in d or "staged_bytes" in row:
+            require("staged_bytes" in row and "direct_ns" in d and
+                    d.get("kernel_transfers") is (row["staged_bytes"] >= 8192),
+                    "inconsistent staged replay")
         # Older snapshots recorded only the winning GPU time. Check both
         # routes when the runner reports independent transfer measurements.
         fields = ("cpu_samples", "direct_samples", "staged_samples")
@@ -207,7 +222,7 @@ def validate_case(row, case, rep, balanced=False):
         has_counts = has_pilot or any(key in d for key in fields)
         if "direct_ns" in d or "staged_ns" in d or has_counts:
             size = 4 * m * (k + n)
-            eligible = size <= 1 << 20
+            eligible = size <= (4 << 20 if "staged_bytes" in row else 1 << 20)
             direct, staged = d.get("direct_ns"), d.get("staged_ns")
             require(type(direct) is int and direct > 0 and "staged_ns" in d
                     and d.get("pinned_bytes") == (size if eligible else 0)
@@ -281,8 +296,8 @@ def collect(zig, repetitions, balanced=False):
                        "benchmarks/qualify.py", "benchmarks/cuda_collect.py"), "commit the sources first")
     meta = dict(revision=output("git", "rev-parse", "HEAD"), os=platform.platform(), zig=output(zig, "version"),
                 processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced, replay=True,
-                tune_latency=True, latency_windows=3, queued_replay=True, split_k=True, adaptive_submission=True,
-                tail_tuning=True, width128=True, compact_weights=True,
+                tune_latency=True, latency_windows=3, queued_replay=True, queued_width=8, split_k=True, adaptive_submission=True,
+                tail_tuning=True, width128=True, compact_weights=True, kernel_transfers=True,
                 gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
@@ -305,6 +320,8 @@ def collect(zig, repetitions, balanced=False):
                     case = CASES[(len(rows) + rep*5) % len(CASES)]
                     validate_case(row, case, rep, balanced)
                     require("mapped_output_bytes" in row, "missing mapped output bytes")
+                    require("queued_width" in row, "missing FP32 queued replay width")
+                    require("staged_bytes" in row, "missing host transfer sizes")
                     if case[0] == "sweep":
                         require("cpu_compact" in row["decision"], "missing compact CPU weight flag")
                     if eligible_dense128(case, meta["width128"]):
@@ -374,6 +391,9 @@ def summarize(data, *, release=False):
                 and meta.get("tune_latency") is True, "invalid latency window count")
     if "queued_replay" in meta:
         require(meta["queued_replay"] is True and replay and "dense128" in meta, "invalid queued replay metadata")
+    if "queued_width" in meta:
+        require(meta.get("queued_replay") is True and type(meta["queued_width"]) is int
+                and meta["queued_width"] == 8, "invalid FP32 queued replay metadata")
     if "split_k" in meta:
         require(meta["split_k"] is True and meta.get("latency_windows") == 3, "invalid split-K metadata")
     if "adaptive_submission" in meta:
@@ -387,12 +407,17 @@ def summarize(data, *, release=False):
                 and meta.get("queued_replay") is True and "dense128" in meta, "invalid width128 metadata")
     if "compact_weights" in meta:
         require(meta["compact_weights"] is True, "invalid compact_weights metadata")
+    if "kernel_transfers" in meta:
+        require(meta["kernel_transfers"] is True and replay and meta.get("queued_width") == 8,
+                "invalid kernel transfer metadata")
     calls = 0
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
         for case, row in zip(common.rotate(CASES, rep*5), run["rows"], strict=True):
             require(("replay" in row) == replay, "inconsistent graph replay records")
             require(("queued_replay" in row) == ("queued_replay" in meta), "inconsistent queued replay records")
+            require(("queued_width" in row) == ("queued_width" in meta), "inconsistent FP32 queued replay records")
+            require(("staged_bytes" in row) == ("kernel_transfers" in meta), "inconsistent host transfer records")
             require(("split_k_enabled" in row) == ("split_k" in meta), "inconsistent split-K records")
             require(("submission" in row) == ("adaptive_submission" in meta), "inconsistent submission records")
             require(("tail_tuning" in row) == ("tail_tuning" in meta), "inconsistent tail tuning records")

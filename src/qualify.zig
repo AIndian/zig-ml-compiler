@@ -139,6 +139,8 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .workspace_limit = if (latency) 10 << 20 else 8 << 20,
     }, &d);
     defer gpu.deinit();
+    var pins: cuda.Registration = .{};
+    defer pins.deinit();
     var req = try gpu.request(&d);
     defer req.deinit();
     const prepare_ns = elapsed(io, start_gpu);
@@ -154,12 +156,21 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
     const replay_start = clock.now(io);
     try req.enableReplay();
     // The first resident enqueue remains immediate. Each further group of
-    // eight calls can share a host submission, still executing eight kernels.
-    if (gpu.usesDense128()) try req.enableQueuedReplay();
+    // eight calls can share a host submission, executing eight full plans.
+    try req.enableQueuedReplay();
     // A tiny result can be stored directly in mapped host memory. Keep
     // the input upload, event pair, wait and CPU copy inside each call.
     const mapped_host = s.kind == .sweep and gpu.usesDense128() and Model.output_len * 4 <= 2048;
     if (mapped_host) try req.enableMappedOutput(2048);
+    // Stable, page-aligned large buffers can be registered once. Smaller
+    // requests keep the caller's pageable buffers and include both CPU copies.
+    const host_bytes = 4 * (Model.input_len + Model.output_len);
+    const registered = host_bytes > 4 << 20;
+    const staged_host = !mapped_host and !registered;
+    if (registered) {
+        try pins.init(api, &d, input, y, 128 << 20);
+        try req.bindTransfers(input, y);
+    } else if (staged_host) try req.enableStagedReplay(4 << 20);
     var resident: cuda.Resident(@TypeOf(req)) = .{};
     defer resident.deinit();
     if (latency) try resident.initBurst(&req, io);
@@ -232,7 +243,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
             const start = clock.now(io);
             const calls = if (j < warm) 1 else group;
             const adaptive = latency and mode == .resident;
-            const own_events = adaptive or (mapped_host and mode == .host);
+            const own_events = adaptive or ((mapped_host or staged_host) and mode == .host);
             if (gpu_time and !own_events) try req.begin();
             for (0..calls) |_| {
                 switch (mode) {
@@ -247,7 +258,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
                         try runner.run(input, scratch, y);
                         std.mem.doNotOptimizeAway(y);
                     },
-                    .host => if (mapped_host) try req.runMapped(input, y) else try req.enqueueHost(input, y),
+                    .host => if (mapped_host) try req.runMapped(input, y) else if (staged_host) try req.runStaged(input, y) else try req.enqueueHost(input, y),
                     .resident => if (adaptive) try resident.run() else try req.enqueue(),
                     .queued => try req.enqueue(),
                     .direct => {
@@ -284,6 +295,9 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .replay_prepare_ns = replay_prepare_ns,
         .replay = req.replay_enabled,
         .queued_replay = req.queued_exec != null,
+        .queued_width = @TypeOf(req).queue_width,
+        .registered_bytes = pins.bytes,
+        .staged_bytes = if (req.staged_graph != null) host_bytes else 0,
         .dense128 = gpu.usesDense128(),
         .mapped_output_bytes = if (req.mapped_output) |mapped| mapped.values.len * 4 else 0,
         .residual128 = gpu.usesResidual128(),

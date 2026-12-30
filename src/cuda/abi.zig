@@ -20,6 +20,7 @@ pub const cudaEventDefault = 0;
 pub const cudaEventBlockingSync = 1;
 pub const cudaEventDisableTiming = 2;
 pub const cudaHostAllocMapped = 2;
+pub const cudaHostRegisterDefault = 0;
 
 // cuda.h driver statuses when PTX cannot be compiled on this installation.
 pub const CUDA_ERROR_NO_BINARY_FOR_GPU = 209;
@@ -96,6 +97,19 @@ const MappingApi = struct {
     }
 };
 
+// Caller-owned pages can be registered independently of mapped allocations.
+const RegistrationApi = struct {
+    cudaHostRegister: *const fn (Handle, usize, c_uint) callconv(.c) c_int,
+    cudaHostUnregister: *const fn (Handle) callconv(.c) c_int,
+
+    fn load(runtime: *Lib) ?RegistrationApi {
+        return .{
+            .cudaHostRegister = runtime.lookup(@FieldType(RegistrationApi, "cudaHostRegister"), "cudaHostRegister") orelse return null,
+            .cudaHostUnregister = runtime.lookup(@FieldType(RegistrationApi, "cudaHostUnregister"), "cudaHostUnregister") orelse return null,
+        };
+    }
+};
+
 /// Optional as a group. A missing graph symbol leaves ordinary dispatch usable.
 const GraphApi = struct {
     cudaStreamBeginCapture: *const fn (Handle, c_int) callconv(.c) c_int,
@@ -121,6 +135,7 @@ pub const Api = struct {
     lt: Lib,
     graphs: ?GraphApi,
     mapping: ?MappingApi,
+    registration: ?RegistrationApi,
     split_k: ?SplitKApi,
 
     cudaGetDeviceCount: *const fn (*c_int) callconv(.c) c_int,
@@ -183,11 +198,12 @@ pub const Api = struct {
         errdefer api.lt.close();
         api.graphs = GraphApi.load(&api.runtime);
         api.mapping = MappingApi.load(&api.runtime);
+        api.registration = RegistrationApi.load(&api.runtime);
         api.split_k = SplitKApi.load(&api.lt);
         @setEvalBranchQuota(10000);
         const info = @typeInfo(Api).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
-            if (T == Lib or T == ?GraphApi or T == ?SplitKApi or T == ?MappingApi) continue;
+            if (T == Lib or T == ?GraphApi or T == ?SplitKApi or T == ?MappingApi or T == ?RegistrationApi) continue;
             const lib = if (comptime std.mem.startsWith(u8, name, "cuda"))
                 &api.runtime
             else if (comptime std.mem.startsWith(u8, name, "cublasLt"))

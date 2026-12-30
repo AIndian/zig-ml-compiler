@@ -135,6 +135,52 @@ class Matrix(unittest.TestCase):
                 row["decision"]["dense128"] = packed
         return data
 
+    def test_kernel_transfers_validate_budgets_and_actual_graphs(self):
+        data = self.width_matrix()
+        data["metadata"].update(queued_width=8, kernel_transfers=True)
+        for run in data["runs"]:
+            for row in run["rows"]:
+                c = row["case"]
+                size = 4 * c["m"] * (c["k"] + c["n"])
+                row.update(queued_width=8, queued_replay=True,
+                           staged_bytes=size if size <= 4 << 20 and not row["mapped_output_bytes"] else 0,
+                           registered_bytes=size if size > 4 << 20 else 0)
+                if c["kind"] == "sweep":
+                    row["decision"].update(kernel_transfers=row["staged_bytes"] >= 8192,
+                                           pinned_bytes=size, direct_ns=3, staged_ns=2)
+        with redirect_stdout(StringIO()):
+            self.assertTrue(qualify.summarize(data, release=True))
+        rows = data["runs"][0]["rows"]
+        for idx in (0, 3, 12, 16, 17, 18):
+            row = rows[idx]
+            for key in ("registered_bytes", "staged_bytes"):
+                with self.assertRaisesRegex(ValueError, "host transfer sizes"):
+                    qualify.validate_case(row | {key: row[key] + 1}, qualify.CASES[idx], 0)
+        d = rows[16]["decision"]
+        for invalid in (dict(kernel_transfers=False), dict(kernel_transfers=1), dict(pinned_bytes=0)):
+            with self.assertRaises(ValueError):
+                qualify.validate_case(rows[16] | dict(decision=d | invalid), qualify.CASES[16], 0)
+        del rows[0]["staged_bytes"], rows[0]["registered_bytes"]
+        with self.assertRaisesRegex(ValueError, "host transfer records"):
+            qualify.summarize(data)
+
+    def test_full_queued_replay_checks_ordinary_and_packed_records(self):
+        data = self.width_matrix()
+        data["metadata"]["queued_width"] = 8
+        for run in data["runs"]:
+            for row in run["rows"]:
+                row.update(queued_width=8, queued_replay=True)
+        with redirect_stdout(StringIO()):
+            self.assertTrue(qualify.summarize(data, release=True))
+        for idx in (0, 3, 12, 18, 21):
+            row = data["runs"][0]["rows"][idx]
+            for override in (dict(queued_width=8.0), dict(queued_width=1), dict(queued_replay=False)):
+                with self.assertRaisesRegex(ValueError, "FP32 queued replay"):
+                    qualify.validate_case(row | override, qualify.CASES[idx], 0)
+        del data["runs"][0]["rows"][3]["queued_width"]
+        with self.assertRaisesRegex(ValueError, "inconsistent FP32 queued"):
+            qualify.summarize(data)
+
     def test_width128_requires_consistent_batch_256_and_mapped_records(self):
         data = self.width_matrix()
         meta = data["metadata"]

@@ -186,6 +186,228 @@ test "resident worker joins on initialization failure and propagates a failed re
     try fails(error.RequestFailed, req.download(&out));
 }
 
+test "staged replay orders odd-length transfers around the model and retains the device result" {
+    const plan = try ml.GraphPlan(1).init(.{
+        .input = .{ .rows = 129, .cols = 1 },
+        .nodes = &.{.{ .matmul = .{ .src = 0, .weights = .{ .rows = 1, .cols = 2 } } }},
+        .outputs = &.{ 1, 0 },
+    }, .{});
+    var api = try cuda.Api.open();
+    defer api.close();
+    var d: cuda.Diagnostic = .{};
+    var model = try cuda.prepare(&api, plan, &.{ 2, -3 }, .{}, &d);
+    defer model.deinit();
+    var req = try model.request(&d);
+    defer req.deinit();
+    var x: [129]f32 = undefined;
+    var y: [387]f32 = undefined;
+    const bytes = @sizeOf(@TypeOf(x)) + @sizeOf(@TypeOf(y));
+    try fails(error.GraphNotCaptured, req.enableStagedReplay(bytes));
+    try req.enableReplay();
+    try fails(error.StagingTooLarge, req.enableStagedReplay(bytes - 1));
+    try fails(error.StagingNotEnabled, req.runStaged(&x, &y));
+    try req.enableStagedReplay(bytes);
+    try fails(error.BufferSizeMismatch, req.runStagedSync(x[0..128], &y));
+    try fails(error.BufferSizeMismatch, req.runStaged(&x, y[0..386]));
+    try req.begin();
+    try fails(error.RequestBusy, req.runStaged(&x, &y));
+    try req.finish();
+    for (0..4) |pass| {
+        for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i + pass)) / 16;
+        x[pass] = -0.0;
+        @memset(req.staged_graph.?.output, std.math.nan(f32));
+        @memset(&y, std.math.nan(f32));
+        if (pass % 2 == 0) {
+            try req.runStaged(&x, &y);
+            _ = try req.elapsedNs();
+        } else {
+            try req.runStagedSync(&x, &y);
+            try fails(error.NotCompleted, req.elapsedNs());
+        }
+        for (x, 0..) |v, i| try same(f32, &.{ v * 2, v * -3 }, y[2 * i ..][0..2]);
+        // The exported input also checks the sign bit on zero.
+        try same(u8, std.mem.sliceAsBytes(&x), std.mem.sliceAsBytes(y[258..]));
+        @memset(req.staged_graph.?.output, std.math.nan(f32));
+        var downloaded: [387]f32 = undefined;
+        try req.download(&downloaded);
+        try same(u8, std.mem.sliceAsBytes(&y), std.mem.sliceAsBytes(&downloaded));
+    }
+    req.disableStagedReplay();
+    req.disableStagedReplay();
+    try fails(error.StagingNotEnabled, req.runStagedSync(&x, &y));
+    try req.begin();
+    try req.enqueue();
+    try req.finish();
+    try req.download(&y);
+    try same(f32, &x, y[258..]);
+}
+
+test "staged replay rolls back failed creation and keeps results private after failed waits" {
+    const Fault = struct {
+        const H = ?*anyopaque;
+        var original: *const cuda.Api = undefined;
+        var frees: usize = 0;
+        var destroyed: usize = 0;
+        fn destroy(exec: H) callconv(.c) c_int {
+            const rc = original.graphs.?.cudaGraphExecDestroy(exec);
+            if (rc == 0) destroyed += 1;
+            return rc;
+        }
+        fn failCopy(_: H, _: ?*const anyopaque, _: usize, _: c_int, _: H) callconv(.c) c_int {
+            return 1;
+        }
+        fn free(ptr: H) callconv(.c) c_int {
+            const rc = original.cudaFreeHost(ptr);
+            if (rc == 0) frees += 1;
+            return rc;
+        }
+        fn noMemory(_: *H, _: H, _: c_ulonglong) callconv(.c) c_int {
+            return 2;
+        }
+        fn failEvent(_: H) callconv(.c) c_int {
+            return 709;
+        }
+        fn failStream(stream: H) callconv(.c) c_int {
+            _ = original.cudaStreamSynchronize(stream);
+            return 709;
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    Fault.original = &api;
+    var hooks = api;
+    hooks.cudaFreeHost = Fault.free;
+    var d: cuda.Diagnostic = .{};
+    const identity = try ml.GraphPlan(0).init(.{ .input = .{ .rows = 1, .cols = 1 }, .nodes = &.{}, .outputs = &.{0} }, .{});
+    var model = try cuda.prepare(&hooks, identity, &.{}, .{}, &d);
+    defer model.deinit();
+    for ([_]bool{ true, false }) |timed| {
+        var req = try model.request(&d);
+        defer req.deinit();
+        try req.enableReplay();
+        // The identity's device copy occurs between the two transfer kernels.
+        hooks.cudaMemcpyAsync = Fault.failCopy;
+        try fails(error.CudaRuntimeFailure, req.enableStagedReplay(8));
+        hooks.cudaMemcpyAsync = api.cudaMemcpyAsync;
+        hooks.graphs.?.cudaGraphInstantiate = Fault.noMemory;
+        try fails(error.DeviceOutOfMemory, req.enableStagedReplay(8));
+        try std.testing.expect(req.staged_graph == null);
+        hooks.graphs = api.graphs;
+        hooks.graphs.?.cudaGraphExecDestroy = Fault.destroy;
+        try req.enableStagedReplay(8);
+        var y = [_]f32{-1};
+        if (timed) {
+            hooks.cudaEventSynchronize = Fault.failEvent;
+            defer hooks.cudaEventSynchronize = api.cudaEventSynchronize;
+            try fails(error.CudaRuntimeFailure, req.runStaged(&.{2}, &y));
+        } else {
+            hooks.cudaStreamSynchronize = Fault.failStream;
+            defer hooks.cudaStreamSynchronize = api.cudaStreamSynchronize;
+            try fails(error.CudaRuntimeFailure, req.runStagedSync(&.{3}, &y));
+        }
+        try same(f32, &.{-1}, &y);
+        try fails(error.RequestFailed, req.download(&y));
+        try fails(error.RequestFailed, req.runStaged(&.{4}, &y));
+    }
+    try std.testing.expectEqual(6, Fault.frees);
+    try std.testing.expectEqual(4, Fault.destroyed);
+}
+
+test "registered caller pages replay new data with and without timing events" {
+    const Probe = struct {
+        // After capture, a matching call must replay both copies in the graph.
+        fn rejectCopy(_: ?*anyopaque, _: ?*const anyopaque, _: usize, _: c_int, _: ?*anyopaque) callconv(.c) c_int {
+            return 709;
+        }
+    };
+    const words = std.heap.page_size_max / @sizeOf(f32);
+    const Model = ml.compile(.{ .rows = words / 2, .cols = 2 }, &.{.{ .matmul = .{ .rows = 2, .cols = 2 } }});
+    const alloc = std.heap.page_allocator;
+    const x = try alloc.alloc(f32, words);
+    defer alloc.free(x);
+    const y = try alloc.alloc(f32, words);
+    defer alloc.free(y);
+    var api = try cuda.Api.open();
+    defer api.close();
+    var hooks = api;
+    var d: cuda.Diagnostic = .{};
+    var model = try cuda.prepare(&hooks, Model.plan, &.{ 2, 0, 0, 3 }, .{}, &d);
+    defer model.deinit();
+    const limit = 2 * words * @sizeOf(f32);
+    var pins: cuda.Registration = .{};
+    defer pins.deinit();
+    try pins.init(&hooks, &d, x, y, limit);
+    try std.testing.expectEqual(limit, pins.bytes);
+    try fails(error.AlreadyInitialized, pins.init(&hooks, &d, x, y, limit));
+    {
+        var req = try model.request(&d);
+        defer req.deinit();
+        try req.enableReplay();
+        try req.bindTransfers(x, y);
+        hooks.cudaMemcpyAsync = Probe.rejectCopy;
+        for (0..4) |pass| {
+            for (x, 0..) |*value, i| value.* = @as(f32, @floatFromInt((i + pass) % 31)) - 15;
+            @memset(y, std.math.nan(f32));
+            if (pass % 2 == 0) {
+                try req.run(x, y);
+                _ = try req.elapsedNs();
+            } else try req.runSync(x, y);
+            for (x, y, 0..) |a, b, i| try std.testing.expectEqual(if (i % 2 == 0) a * 2 else a * 3, b);
+        }
+    }
+    pins.deinit();
+    try std.testing.expectEqual(0, pins.bytes);
+    // Re-registering the same pages would fail if either registration leaked.
+    try pins.init(&hooks, &d, x, y, limit);
+}
+
+test "registration checks both ranges before pinning and rolls back an output failure" {
+    const Probe = struct {
+        var calls: usize = 0;
+        var releases: usize = 0;
+        var released: ?*anyopaque = null;
+        fn pin(_: ?*anyopaque, _: usize, _: c_uint) callconv(.c) c_int {
+            calls += 1;
+            return if (calls == 2) 2 else 0;
+        }
+        fn unpin(ptr: ?*anyopaque) callconv(.c) c_int {
+            releases += 1;
+            released = ptr;
+            return 0;
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    var hooks = api;
+    hooks.registration = null;
+    var d: cuda.Diagnostic = .{};
+    const page = std.heap.pageSize();
+    const words = page / @sizeOf(f32);
+    const alloc = std.heap.page_allocator;
+    const pages = try alloc.alloc(f32, 3 * words);
+    defer alloc.free(pages);
+    const x = pages[0..words];
+    const y = pages[words..][0..words];
+    var pins: cuda.Registration = .{};
+    defer pins.deinit();
+    try fails(error.HostRegistrationUnavailable, pins.init(&hooks, &d, x, y, 2 * page));
+    hooks.registration = .{ .cudaHostRegister = Probe.pin, .cudaHostUnregister = Probe.unpin };
+    try fails(error.RegistrationLimitExceeded, pins.init(&hooks, &d, x, y, 2 * page - 1));
+    try fails(error.BufferSizeMismatch, pins.init(&hooks, &d, x[0..0], y, 2 * page));
+    try fails(error.MisalignedBuffer, pins.init(&hooks, &d, x, y[0 .. words - 1], 2 * page));
+    try fails(error.MisalignedBuffer, pins.init(&hooks, &d, x, pages[words + 1 ..][0..words], 2 * page));
+    try fails(error.OverlappingBuffers, pins.init(&hooks, &d, pages[0 .. 2 * words], y, 3 * page));
+    try std.testing.expectEqual(0, Probe.calls);
+    try fails(error.DeviceOutOfMemory, pins.init(&hooks, &d, x, y, 2 * page));
+    pins.deinit();
+    try std.testing.expect(Probe.calls == 2 and Probe.releases == 1 and @intFromPtr(Probe.released) == @intFromPtr(x.ptr));
+    try std.testing.expect(pins.bytes == 0 and d.status == 2);
+    try pins.init(&hooks, &d, x, y, 2 * page);
+    pins.deinit();
+    pins.deinit();
+    try std.testing.expectEqual(3, Probe.releases);
+}
+
 test "automatic replay keeps warmup data private and routes only matching transfers" {
     const Model = ml.compile(.{ .rows = 1, .cols = 2 }, &.{.{ .matmul = .{ .rows = 2, .cols = 2 } }});
     var api = try cuda.Api.open();

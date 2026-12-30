@@ -361,6 +361,91 @@ test "automatic dispatch respects the combined staging limit and invalidates a c
     }
 }
 
+test "mapped transfer calibration, staged CUDA cache hits and fallback respect policy and current buffers" {
+    const Layer = ml.compile(.{ .rows = 8, .cols = 128 }, &.{
+        .{ .matmul = .{ .rows = 128, .cols = 128 } }, .{ .bias = 128 }, .relu,
+    });
+    const Auto = cuda.Auto(Layer);
+    const bytes = (Layer.input_len + Layer.output_len) * @sizeOf(f32);
+    const options: cuda.AutoOptions = .{ .pinned_limit = bytes, .confirmation_ns = 0 };
+    const io = std.testing.io;
+    var api = try cuda.Api.open();
+    defer api.close();
+    var runner: Auto = .{};
+    defer runner.deinit();
+    var cache: Auto.Cache = .{};
+    var input: [Layer.input_len]f32 = @splat(1);
+    var weights: [Layer.param_len]f32 = @splat(1);
+    var scratch: [Layer.scratch_len]f32 = undefined;
+    var output: [Layer.output_len]f32 = undefined;
+    try runner.init(io, &api, &weights, &input, &cache, options);
+    const d = runner.decision;
+    try expect(d.reason == .measured and d.replay and d.kernel_transfers and d.pinned_bytes == bytes);
+    try expect(d.staged_samples == 27 and d.staged_ns.? > 0 and d.staged_ns == d.initial_staged_ns);
+    try expect(d.cuda_ns == @min(d.direct_ns, d.staged_ns.?) and runner.staging == null);
+    try expect((runner.request != null and runner.request.?.staged_graph != null) == d.useStaging());
+    runner.deinit();
+
+    // Keep the real calibration key but exercise a staged win on any host.
+    cache.decision.device = .cuda;
+    cache.decision.direct_ns = 2;
+    cache.decision.staged_ns = 1;
+    cache.decision.cuda_ns = 1;
+    weights[0] = 3;
+    try runner.init(io, &api, &weights, null, &cache, options);
+    try expect(runner.decision.cache_hit and runner.decision.useStaging() and runner.staging == null);
+    const req = &runner.request.?;
+    try expect(req.staged_graph != null and req.bound_graph == null);
+    for ([_]f32{ 2, -1, 3 }) |v| {
+        @memset(&input, v);
+        @memset(&output, std.math.nan(f32));
+        try runner.run(&input, &scratch, &output);
+        try std.testing.expectError(error.NotCompleted, req.elapsedNs());
+        for (output, 0..) |actual, i| {
+            const scale: f32 = if (i % 128 == 0) 130 else 128;
+            try expect(actual == @max(0, v * scale + 1));
+        }
+    }
+    runner.deinit();
+
+    // A cache hit must not silently switch to a different transfer graph.
+    const Fault = struct {
+        fn noAlias(ptr: *?*anyopaque, _: ?*anyopaque, _: c_uint) callconv(.c) c_int {
+            ptr.* = null;
+            return 0;
+        }
+    };
+    var unavailable = api;
+    unavailable.mapping.?.cudaHostGetDevicePointer = Fault.noAlias;
+    var stale = cache;
+    try runner.init(io, &unavailable, &weights, null, &stale, options);
+    try expect(stale.key == null and runner.request == null and runner.cause.? == error.CachedKernelUnavailable);
+    runner.deinit();
+
+    unavailable.mapping = null;
+    const Policy = struct { settings: cuda.AutoOptions, mapping: bool = true };
+    for ([_]Policy{
+        .{ .settings = .{ .pinned_limit = bytes - 1, .confirmation_ns = 0 } },
+        .{ .settings = .{ .pinned_limit = bytes, .confirmation_ns = 0, .kernel_transfers = false } },
+        .{ .settings = .{ .pinned_limit = bytes, .confirmation_ns = 0, .replay = false } },
+        .{ .settings = options, .mapping = false },
+    }) |case| {
+        const driver = if (case.mapping) &api else &unavailable;
+        const policy = case.settings;
+        var entry = cache;
+        try runner.init(io, driver, &weights, null, &entry, policy);
+        try expect(entry.key == null and !runner.decision.cache_hit and runner.request == null);
+        runner.deinit();
+        try runner.init(io, driver, &weights, &input, &entry, policy);
+        const fallback = runner.decision;
+        try expect(fallback.reason == .measured and !fallback.kernel_transfers);
+        const fits = policy.pinned_limit >= bytes;
+        try expect(fallback.pinned_bytes == (if (fits) bytes else @as(usize, 0)));
+        try expect((fallback.staged_ns != null) == fits);
+        runner.deinit();
+    }
+}
+
 test "a failed pin on a cached CUDA choice falls back to CPU and permits a clean retry" {
     const Fault = struct {
         fn fail(_: *?*anyopaque, _: usize) callconv(.c) c_int {

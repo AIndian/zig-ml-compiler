@@ -48,7 +48,7 @@ def environment(data):
                                         meta.get("residual128"), meta.get("tune_latency"),
                                         meta.get("latency_windows"), meta.get("queued_replay"), meta.get("split_k"),
                                         meta.get("adaptive_submission"), meta.get("tail_tuning"), meta.get("width128"),
-                                        compact))
+                                        compact, meta.get("queued_width"), meta.get("kernel_transfers")))
 
 
 def check_samples(data, seen):

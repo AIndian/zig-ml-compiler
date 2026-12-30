@@ -12,6 +12,7 @@ pub const Api = abi.Api;
 pub const Diagnostic = ctx.Diagnostic;
 pub const probe = ctx.probe;
 pub const DeviceBuffer = request_mod.DeviceBuffer;
+pub const Registration = @import("cuda/registration.zig").Registration;
 pub const Resident = @import("cuda/resident.zig").Resident;
 pub const Auto = @import("cuda/auto.zig").Auto;
 pub const AutoOptions = @import("cuda/auto.zig").Options;

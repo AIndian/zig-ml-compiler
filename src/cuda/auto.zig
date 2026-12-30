@@ -12,7 +12,9 @@ pub const Options = struct {
     /// Bound explicit model and request allocations, excluding driver state.
     device_limit: usize = std.math.maxInt(usize),
     /// Maximum page-locked host bytes for both transfers. Zero disables staging.
-    pinned_limit: usize = 1024 * 1024,
+    pinned_limit: usize = 4 * 1024 * 1024,
+    /// Allow mapped copy kernels for replay when both buffers fit.
+    kernel_transfers: bool = true,
     /// Limit the CPU copy of weights in panel order. Zero keeps row-major weights.
     cpu_pack_limit: usize = 1024 * 1024,
     /// Allow lossless half-size storage of eligible prepared CPU weights.
@@ -43,6 +45,8 @@ pub const Decision = struct {
     staged_samples: usize = 0,
     /// Host bytes used to measure the CUDA candidate, even if CPU won.
     pinned_bytes: usize = 0,
+    /// The staged calibration used a pair of mapped copy kernels.
+    kernel_transfers: bool = false,
     /// Host bytes used to prepare the CPU candidate, even when CUDA wins.
     cpu_packed_bytes: usize = 0,
     /// The CPU candidate used lossless binary16 storage, with FP32 math.
@@ -71,7 +75,7 @@ pub fn Auto(comptime Model: type) type {
         const Panels = cpu_layout.Panels(Model);
         const Compact = if (cpu_layout.native_compact) cpu_layout.CompactPanels(Model) else void;
         const Path = enum { cpu, direct, pinned };
-        const Key = struct { info: ctx.Info, options: Options, replay: bool, compact: bool };
+        const Key = struct { info: ctx.Info, options: Options, replay: bool, compact: bool, mapping: bool };
         pub const Cache = struct {
             pub const compiled_model = Model;
             key: ?Key = null,
@@ -124,7 +128,7 @@ pub fn Auto(comptime Model: type) type {
             // Different caller weights can require a full-size CPU panel.
             const compact = Compact != void and options.compact_weights and
                 @sizeOf(Compact) <= options.cpu_pack_limit and Compact.canPack(self.params);
-            const key: Key = .{ .info = info, .options = options, .replay = options.replay and api.graphs != null, .compact = compact };
+            const key: Key = .{ .info = info, .options = options, .replay = options.replay and api.graphs != null, .compact = compact, .mapping = api.mapping != null };
             const hit = cache.key != null and std.meta.eql(cache.key.?, key);
             if (!hit) cache.clear();
             if (!hit and sample == null) return;
@@ -170,13 +174,27 @@ pub fn Auto(comptime Model: type) type {
             if (@sizeOf(Staging) != 0 and @sizeOf(Staging) <= options.pinned_limit and
                 (!hit or cache.decision.useStaging()))
             {
-                var memory: ?*anyopaque = null;
-                d.operation = "cudaMallocHost";
-                try d.runtime(api.cudaMallocHost(&memory, @sizeOf(Staging)));
-                self.staging = @ptrCast(@alignCast(memory orelse return error.DeviceOutOfMemory));
-                if (key.replay) {
-                    const buffers = self.staging.?;
-                    try self.request.?.bindTransfers(&buffers.input, &buffers.output);
+                const request = &self.request.?;
+                if (key.replay and key.mapping and options.kernel_transfers and @sizeOf(Staging) >= 8192 and
+                    (!hit or cache.decision.kernel_transfers))
+                {
+                    request.enableStagedReplay(options.pinned_limit) catch |err| {
+                        if (err != error.UnsupportedTransfers) return err;
+                        if (hit) {
+                            cache.clear();
+                            return error.CachedKernelUnavailable;
+                        }
+                    };
+                }
+                if (request.staged_graph == null) {
+                    var memory: ?*anyopaque = null;
+                    d.operation = "cudaMallocHost";
+                    try d.runtime(api.cudaMallocHost(&memory, @sizeOf(Staging)));
+                    self.staging = @ptrCast(@alignCast(memory orelse return error.DeviceOutOfMemory));
+                    if (key.replay) {
+                        const buffers = self.staging.?;
+                        try request.bindTransfers(&buffers.input, &buffers.output);
+                    }
                 }
             }
             if (hit) {
@@ -198,16 +216,23 @@ pub fn Auto(comptime Model: type) type {
             }
             if (self.decision.cpu_packed_bytes == 0 or self.decision.device != .cpu)
                 self.freePanels();
-            if (self.decision.reason == .measured and self.staging != null)
+            if (self.decision.reason == .measured and self.hasStaging()) {
                 self.decision.pinned_bytes = @sizeOf(Staging);
+                self.decision.kernel_transfers = self.request.?.staged_graph != null;
+            }
             if (self.decision.device == .cpu) {
                 self.releaseCuda();
             } else if (!self.decision.useStaging()) {
                 self.request.?.unbindTransfers();
+                self.request.?.disableStagedReplay();
                 self.freeStaging();
             }
             if (self.decision.reason == .measured)
                 cache.* = .{ .key = key, .decision = self.decision };
+        }
+
+        fn hasStaging(self: *const Self) bool {
+            return self.staging != null or self.request.?.staged_graph != null;
         }
 
         fn valid(expected: *const Output, output: *const Output) bool {
@@ -248,7 +273,7 @@ pub fn Auto(comptime Model: type) type {
             defer alloc.destroy(expected);
             const output = try alloc.create(Output);
             defer alloc.destroy(output);
-            const staged = if (self.staging != null) try alloc.create(Output) else null;
+            const staged = if (self.hasStaging()) try alloc.create(Output) else null;
             defer if (staged) |p| alloc.destroy(p);
 
             // The CPU oracle must remain independent of the packed layout.
@@ -363,6 +388,7 @@ pub fn Auto(comptime Model: type) type {
         // CPU copies. Never publish staged bytes after a failed completion.
         fn runCuda(self: *Self, input: *const Input, output: *Output) !void {
             const request = &self.request.?;
+            if (request.staged_graph != null) return request.runStagedSync(input, output);
             if (self.staging) |buffers| {
                 @memcpy(&buffers.input, input);
                 try request.runSync(&buffers.input, &buffers.output);
