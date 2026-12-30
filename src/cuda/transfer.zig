@@ -50,7 +50,10 @@ pub const Transfers = struct {
         var device: abi.Handle = null;
         // CUDA takes void* to query an address. The upload kernel only reads
         // the input slice, even when the device and host addresses differ.
-        try d.runtime(mapping.cudaHostGetDevicePointer(&device, @constCast(host), 0));
+        const rc = mapping.cudaHostGetDevicePointer(&device, @constCast(host), 0);
+        // Valid, request-owned pinned storage can still be unmappable.
+        if (rc == abi.cudaErrorInvalidValue) return error.UnsupportedTransfers;
+        try d.runtime(rc);
         return device orelse error.UnsupportedTransfers;
     }
 

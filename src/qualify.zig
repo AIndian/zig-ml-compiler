@@ -140,7 +140,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
     }, &d);
     defer gpu.deinit();
     var pins: cuda.Registration = .{};
-    defer pins.deinit();
+    defer pins.deinit() catch @panic("cannot release registered host pages");
     var req = try gpu.request(&d);
     defer req.deinit();
     const prepare_ns = elapsed(io, start_gpu);
@@ -158,6 +158,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
     // The first resident enqueue remains immediate. Each further group of
     // eight calls can share a host submission, executing eight full plans.
     try req.enableQueuedReplay();
+    if (gpu.usesDense128()) try req.enableTimedReplay();
     // A tiny result can be stored directly in mapped host memory. Keep
     // the input upload, event pair, wait and CPU copy inside each call.
     const mapped_host = s.kind == .sweep and gpu.usesDense128() and Model.output_len * 4 <= 2048;
@@ -243,7 +244,8 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
             const start = clock.now(io);
             const calls = if (j < warm) 1 else group;
             const adaptive = latency and mode == .resident;
-            const own_events = adaptive or ((mapped_host or staged_host) and mode == .host);
+            const timed_replay = mode == .resident and req.timed_exec != null;
+            const own_events = adaptive or timed_replay or ((mapped_host or staged_host) and mode == .host);
             if (gpu_time and !own_events) try req.begin();
             for (0..calls) |_| {
                 switch (mode) {
@@ -259,7 +261,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
                         std.mem.doNotOptimizeAway(y);
                     },
                     .host => if (mapped_host) try req.runMapped(input, y) else if (staged_host) try req.runStaged(input, y) else try req.enqueueHost(input, y),
-                    .resident => if (adaptive) try resident.run() else try req.enqueue(),
+                    .resident => if (adaptive) try resident.run() else if (timed_replay) try req.runTimedReplay() else try req.enqueue(),
                     .queued => try req.enqueue(),
                     .direct => {
                         if (s.kind != .large) unreachable;
@@ -296,6 +298,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .replay = req.replay_enabled,
         .queued_replay = req.queued_exec != null,
         .queued_width = @TypeOf(req).queue_width,
+        .timed_replay = req.timed_exec != null,
         .registered_bytes = pins.bytes,
         .staged_bytes = if (req.staged_graph != null) host_bytes else 0,
         .dense128 = gpu.usesDense128(),

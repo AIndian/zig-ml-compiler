@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 // driver_types.h
 pub const cudaDevAttrComputeCapabilityMajor = 75;
 pub const cudaDevAttrComputeCapabilityMinor = 76;
+pub const cudaErrorInvalidValue = 1;
 pub const cudaErrorMemoryAllocation = 2;
 pub const cudaErrorInsufficientDriver = 35;
 pub const cudaErrorNoDevice = 100;
@@ -19,6 +20,7 @@ pub const cudaStreamCaptureModeThreadLocal = 1;
 pub const cudaEventDefault = 0;
 pub const cudaEventBlockingSync = 1;
 pub const cudaEventDisableTiming = 2;
+pub const cudaEventRecordExternal = 1;
 pub const cudaHostAllocMapped = 2;
 pub const cudaHostRegisterDefault = 0;
 
@@ -112,6 +114,8 @@ const RegistrationApi = struct {
 
 /// Optional as a group. A missing graph symbol leaves ordinary dispatch usable.
 const GraphApi = struct {
+    const Record = *const fn (Handle, Handle, c_uint) callconv(.c) c_int;
+    cudaEventRecordWithFlags: ?Record,
     cudaStreamBeginCapture: *const fn (Handle, c_int) callconv(.c) c_int,
     cudaStreamEndCapture: *const fn (Handle, *Handle) callconv(.c) c_int,
     cudaGraphInstantiate: *const fn (*Handle, Handle, c_ulonglong) callconv(.c) c_int,
@@ -123,7 +127,9 @@ const GraphApi = struct {
         var graphs: GraphApi = undefined;
         const info = @typeInfo(GraphApi).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
-            @field(graphs, name) = runtime.lookup(T, name) orelse return null;
+            if (T == ?Record) {
+                @field(graphs, name) = runtime.lookup(Record, name);
+            } else @field(graphs, name) = runtime.lookup(T, name) orelse return null;
         }
         return graphs;
     }

@@ -169,6 +169,9 @@ def validate_case(row, case, rep, balanced=False):
                 and row["staged_bytes"] == (size if size <= 4 << 20 and not row.get("mapped_output_bytes") else 0)
                 and row["registered_bytes"] == (size if size > 4 << 20 else 0),
                 "invalid host transfer sizes")
+    if "timed_replay" in row:
+        require(row.get("replay") is True and type(row["timed_replay"]) is bool
+                and row["timed_replay"] is row.get("dense128"), "invalid timed replay")
     if "queued_width" in row:
         require(row.get("replay") is True and row.get("queued_replay") is True
                 and type(row["queued_width"]) is int and row["queued_width"] == 8,
@@ -297,7 +300,7 @@ def collect(zig, repetitions, balanced=False):
     meta = dict(revision=output("git", "rev-parse", "HEAD"), os=platform.platform(), zig=output(zig, "version"),
                 processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced, replay=True,
                 tune_latency=True, latency_windows=3, queued_replay=True, queued_width=8, split_k=True, adaptive_submission=True,
-                tail_tuning=True, width128=True, compact_weights=True, kernel_transfers=True,
+                tail_tuning=True, width128=True, compact_weights=True, kernel_transfers=True, timed_replay=True,
                 gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
@@ -322,6 +325,7 @@ def collect(zig, repetitions, balanced=False):
                     require("mapped_output_bytes" in row, "missing mapped output bytes")
                     require("queued_width" in row, "missing FP32 queued replay width")
                     require("staged_bytes" in row, "missing host transfer sizes")
+                    require("timed_replay" in row, "missing timed replay")
                     if case[0] == "sweep":
                         require("cpu_compact" in row["decision"], "missing compact CPU weight flag")
                     if eligible_dense128(case, meta["width128"]):
@@ -410,6 +414,9 @@ def summarize(data, *, release=False):
     if "kernel_transfers" in meta:
         require(meta["kernel_transfers"] is True and replay and meta.get("queued_width") == 8,
                 "invalid kernel transfer metadata")
+    if "timed_replay" in meta:
+        require(meta["timed_replay"] is True and meta.get("kernel_transfers") is True,
+                "invalid timed replay metadata")
     calls = 0
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
@@ -418,6 +425,7 @@ def summarize(data, *, release=False):
             require(("queued_replay" in row) == ("queued_replay" in meta), "inconsistent queued replay records")
             require(("queued_width" in row) == ("queued_width" in meta), "inconsistent FP32 queued replay records")
             require(("staged_bytes" in row) == ("kernel_transfers" in meta), "inconsistent host transfer records")
+            require(("timed_replay" in row) == ("timed_replay" in meta), "inconsistent timed replay records")
             require(("split_k_enabled" in row) == ("split_k" in meta), "inconsistent split-K records")
             require(("submission" in row) == ("adaptive_submission" in meta), "inconsistent submission records")
             require(("tail_tuning" in row) == ("tail_tuning" in meta), "inconsistent tail tuning records")

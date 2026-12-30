@@ -137,12 +137,12 @@ class Matrix(unittest.TestCase):
 
     def test_kernel_transfers_validate_budgets_and_actual_graphs(self):
         data = self.width_matrix()
-        data["metadata"].update(queued_width=8, kernel_transfers=True)
+        data["metadata"].update(queued_width=8, kernel_transfers=True, timed_replay=True)
         for run in data["runs"]:
             for row in run["rows"]:
                 c = row["case"]
                 size = 4 * c["m"] * (c["k"] + c["n"])
-                row.update(queued_width=8, queued_replay=True,
+                row.update(queued_width=8, queued_replay=True, timed_replay=row["dense128"],
                            staged_bytes=size if size <= 4 << 20 and not row["mapped_output_bytes"] else 0,
                            registered_bytes=size if size > 4 << 20 else 0)
                 if c["kind"] == "sweep":
@@ -153,6 +153,8 @@ class Matrix(unittest.TestCase):
         rows = data["runs"][0]["rows"]
         for idx in (0, 3, 12, 16, 17, 18):
             row = rows[idx]
+            with self.assertRaisesRegex(ValueError, "timed replay"):
+                qualify.validate_case(row | dict(timed_replay=not row["dense128"]), qualify.CASES[idx], 0)
             for key in ("registered_bytes", "staged_bytes"):
                 with self.assertRaisesRegex(ValueError, "host transfer sizes"):
                     qualify.validate_case(row | {key: row[key] + 1}, qualify.CASES[idx], 0)

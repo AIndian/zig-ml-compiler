@@ -414,6 +414,9 @@ test "mapped transfer calibration, staged CUDA cache hits and fallback respect p
             ptr.* = null;
             return 0;
         }
+        fn unmappable(_: *?*anyopaque, _: ?*anyopaque, _: c_uint) callconv(.c) c_int {
+            return 1;
+        }
     };
     var unavailable = api;
     unavailable.mapping.?.cudaHostGetDevicePointer = Fault.noAlias;
@@ -422,6 +425,15 @@ test "mapped transfer calibration, staged CUDA cache hits and fallback respect p
     try expect(stale.key == null and runner.request == null and runner.cause.? == error.CachedKernelUnavailable);
     runner.deinit();
 
+    unavailable.mapping.?.cudaHostGetDevicePointer = Fault.unmappable;
+    stale = cache;
+    try runner.init(io, &unavailable, &weights, null, &stale, options);
+    try expect(stale.key == null and runner.request == null and runner.cause.? == error.CachedKernelUnavailable);
+    runner.deinit();
+    try runner.init(io, &unavailable, &weights, &input, &stale, options);
+    try expect(runner.decision.reason == .measured and runner.decision.pinned_bytes == bytes);
+    try expect(!runner.decision.kernel_transfers and runner.decision.staged_ns != null);
+    runner.deinit();
     unavailable.mapping = null;
     const Policy = struct { settings: cuda.AutoOptions, mapping: bool = true };
     for ([_]Policy{

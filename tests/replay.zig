@@ -267,8 +267,8 @@ test "staged replay rolls back failed creation and keeps results private after f
         fn failEvent(_: H) callconv(.c) c_int {
             return 709;
         }
-        fn failStream(stream: H) callconv(.c) c_int {
-            _ = original.cudaStreamSynchronize(stream);
+        fn failAfterEvent(event: H) callconv(.c) c_int {
+            _ = original.cudaEventSynchronize(event);
             return 709;
         }
     };
@@ -301,8 +301,8 @@ test "staged replay rolls back failed creation and keeps results private after f
             defer hooks.cudaEventSynchronize = api.cudaEventSynchronize;
             try fails(error.CudaRuntimeFailure, req.runStaged(&.{2}, &y));
         } else {
-            hooks.cudaStreamSynchronize = Fault.failStream;
-            defer hooks.cudaStreamSynchronize = api.cudaStreamSynchronize;
+            hooks.cudaEventSynchronize = Fault.failAfterEvent;
+            defer hooks.cudaEventSynchronize = api.cudaEventSynchronize;
             try fails(error.CudaRuntimeFailure, req.runStagedSync(&.{3}, &y));
         }
         try same(f32, &.{-1}, &y);
@@ -311,6 +311,66 @@ test "staged replay rolls back failed creation and keeps results private after f
     }
     try std.testing.expectEqual(6, Fault.frees);
     try std.testing.expectEqual(4, Fault.destroyed);
+}
+
+test "timed replay captures both events and waits once per prediction" {
+    const Probe = struct {
+        const H = ?*anyopaque;
+        var original: *const cuda.Api = undefined;
+        var records: usize = 0;
+        var launches: usize = 0;
+        var waits: usize = 0;
+        fn record(event: H, stream: H, flags: c_uint) callconv(.c) c_int {
+            if (flags != 1) return 1;
+            records += 1;
+            return original.graphs.?.cudaEventRecordWithFlags.?(event, stream, flags);
+        }
+        fn launch(exec: H, stream: H) callconv(.c) c_int {
+            launches += 1;
+            return original.graphs.?.cudaGraphLaunch(exec, stream);
+        }
+        fn wait(event: H) callconv(.c) c_int {
+            waits += 1;
+            if (waits == 4) return 709;
+            return original.cudaEventSynchronize(event);
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    Probe.original = &api;
+    var hooks = api;
+    var d: cuda.Diagnostic = .{};
+    const Layer = ml.compile(.{ .rows = 16, .cols = 128 }, &.{
+        .{ .matmul = .{ .rows = 128, .cols = 128 } }, .{ .bias = 128 }, .relu,
+    });
+    const weights: [Layer.param_len]f32 = @splat(1);
+    var model = try cuda.prepare(&hooks, Layer.plan, &weights, .{}, &d);
+    defer model.deinit();
+    var req = try model.request(&d);
+    defer req.deinit();
+    try fails(error.GraphNotCaptured, req.enableTimedReplay());
+    try req.enableReplay();
+    hooks.graphs.?.cudaEventRecordWithFlags = null;
+    try fails(error.ExternalEventsUnavailable, req.enableTimedReplay());
+    hooks.graphs.?.cudaEventRecordWithFlags = Probe.record;
+    hooks.graphs.?.cudaGraphLaunch = Probe.launch;
+    hooks.cudaEventSynchronize = Probe.wait;
+    try req.enableTimedReplay();
+    try req.enableTimedReplay();
+    try fails(error.InputNotReady, req.runTimedReplay());
+    var result: [Layer.output_len]f32 = undefined;
+    for ([_]f32{ 1, 0, 2 }) |v| {
+        const input: [Layer.input_len]f32 = @splat(v);
+        try req.upload(&input);
+        try req.runTimedReplay();
+        _ = try req.elapsedNs();
+        try req.download(&result);
+        for (result) |value| try std.testing.expectEqual(v * 128 + 1, value);
+    }
+    try std.testing.expect(Probe.records == 2 and Probe.launches == 3 and Probe.waits == 3);
+    try fails(error.CudaRuntimeFailure, req.runTimedReplay());
+    try fails(error.RequestFailed, req.runTimedReplay());
+    try fails(error.NotCompleted, req.elapsedNs());
 }
 
 test "registered caller pages replay new data with and without timing events" {
@@ -335,7 +395,7 @@ test "registered caller pages replay new data with and without timing events" {
     defer model.deinit();
     const limit = 2 * words * @sizeOf(f32);
     var pins: cuda.Registration = .{};
-    defer pins.deinit();
+    errdefer pins.deinit() catch @panic("CUDA host unregistration failed");
     try pins.init(&hooks, &d, x, y, limit);
     try std.testing.expectEqual(limit, pins.bytes);
     try fails(error.AlreadyInitialized, pins.init(&hooks, &d, x, y, limit));
@@ -354,11 +414,19 @@ test "registered caller pages replay new data with and without timing events" {
             } else try req.runSync(x, y);
             for (x, y, 0..) |a, b, i| try std.testing.expectEqual(if (i % 2 == 0) a * 2 else a * 3, b);
         }
+        @memset(x, 2);
+        @memset(y, -1);
+        try req.begin();
+        try req.enqueueHost(x, y);
+        req.unbindTransfers();
+        try req.finish();
+        for (y, 0..) |v, i| try std.testing.expectEqual(@as(f32, if (i % 2 == 0) 4 else 6), v);
     }
-    pins.deinit();
+    try pins.deinit();
     try std.testing.expectEqual(0, pins.bytes);
     // Re-registering the same pages would fail if either registration leaked.
     try pins.init(&hooks, &d, x, y, limit);
+    try pins.deinit();
 }
 
 test "registration checks both ranges before pinning and rolls back an output failure" {
@@ -389,7 +457,7 @@ test "registration checks both ranges before pinning and rolls back an output fa
     const x = pages[0..words];
     const y = pages[words..][0..words];
     var pins: cuda.Registration = .{};
-    defer pins.deinit();
+    errdefer pins.deinit() catch @panic("CUDA host unregistration failed");
     try fails(error.HostRegistrationUnavailable, pins.init(&hooks, &d, x, y, 2 * page));
     hooks.registration = .{ .cudaHostRegister = Probe.pin, .cudaHostUnregister = Probe.unpin };
     try fails(error.RegistrationLimitExceeded, pins.init(&hooks, &d, x, y, 2 * page - 1));
@@ -399,13 +467,62 @@ test "registration checks both ranges before pinning and rolls back an output fa
     try fails(error.OverlappingBuffers, pins.init(&hooks, &d, pages[0 .. 2 * words], y, 3 * page));
     try std.testing.expectEqual(0, Probe.calls);
     try fails(error.DeviceOutOfMemory, pins.init(&hooks, &d, x, y, 2 * page));
-    pins.deinit();
+    try pins.deinit();
     try std.testing.expect(Probe.calls == 2 and Probe.releases == 1 and @intFromPtr(Probe.released) == @intFromPtr(x.ptr));
     try std.testing.expect(pins.bytes == 0 and d.status == 2);
     try pins.init(&hooks, &d, x, y, 2 * page);
-    pins.deinit();
-    pins.deinit();
+    try pins.deinit();
+    try pins.deinit();
     try std.testing.expectEqual(3, Probe.releases);
+}
+
+test "failed unregister retains only unresolved pages, including rollback after an output error" {
+    const Probe = struct {
+        var output: usize = 0;
+        var reject_output = false;
+        var fail_release: usize = 0;
+        var calls = [_]usize{ 0, 0 };
+        fn pin(ptr: ?*anyopaque, _: usize, _: c_uint) callconv(.c) c_int {
+            return if (reject_output and @intFromPtr(ptr) == output) 2 else 0;
+        }
+        fn unpin(ptr: ?*anyopaque) callconv(.c) c_int {
+            const address = @intFromPtr(ptr);
+            calls[@intFromBool(address == output)] += 1;
+            return if (address == fail_release) 709 else 0;
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    api.registration = .{ .cudaHostRegister = Probe.pin, .cudaHostUnregister = Probe.unpin };
+    const page = std.heap.pageSize();
+    const words = page / @sizeOf(f32);
+    const pages = try std.heap.page_allocator.alloc(f32, 3 * words);
+    defer std.heap.page_allocator.free(pages);
+    const x = pages[0..words];
+    const y = pages[words..];
+    var pins: cuda.Registration = .{};
+    var d: cuda.Diagnostic = .{};
+    Probe.output = @intFromPtr(y.ptr);
+    Probe.fail_release = Probe.output;
+    try pins.init(&api, &d, x, y, 3 * page);
+    try fails(error.HostUnregisterFailed, pins.deinit());
+    try std.testing.expect(pins.input == null and @intFromPtr(pins.output) == Probe.output);
+    try std.testing.expect(pins.bytes == 2 * page and pins.release_status == 709);
+    try fails(error.AlreadyInitialized, pins.init(&api, &d, x, y, 3 * page));
+    Probe.fail_release = 0;
+    try pins.deinit();
+    try same(usize, &.{ 1, 2 }, &Probe.calls);
+
+    Probe.reject_output = true;
+    Probe.fail_release = @intFromPtr(x.ptr);
+    try fails(error.HostUnregisterFailed, pins.init(&api, &d, x, y, 3 * page));
+    try std.testing.expect(pins.output == null and @intFromPtr(pins.input) == Probe.fail_release);
+    try std.testing.expect(pins.bytes == page and d.status == 709);
+    try same(u8, "cudaHostUnregister(input)", d.operation);
+    Probe.fail_release = 0;
+    try pins.deinit();
+    try std.testing.expect(pins.bytes == 0 and pins.api == null and pins.release_status == 0);
+    try same(usize, &.{ 3, 2 }, &Probe.calls);
 }
 
 test "automatic replay keeps warmup data private and routes only matching transfers" {
