@@ -361,6 +361,55 @@ test "automatic dispatch respects the combined staging limit and invalidates a c
     }
 }
 
+test "paired GPU confirmation tolerates one stalled staged window" {
+    const Layer = ml.compile(.{ .rows = 8, .cols = 128 }, &.{
+        .{ .matmul = .{ .rows = 128, .cols = 128 } }, .{ .bias = 128 }, .relu,
+    });
+    const Timer = struct {
+        reads: usize = 0,
+        window: usize = 0,
+        ticks: usize = 0,
+        ns: i96 = 0,
+
+        fn now(ctx: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const block = self.reads / 30;
+            self.reads += 1;
+            if (block < 9) {
+                const pilot = [_]i96{ 100, 10, 12 };
+                self.ns += pilot[(block + block / 3) % 3];
+            } else {
+                // Each share is 720 ns. Only the last staged window stalls.
+                const costs = [_]usize{ 10, 12, 10, 12, 30, 12 };
+                const cost = costs[self.window];
+                self.ns += cost;
+                self.ticks += 1;
+                if (self.ticks == 1 + 720 / cost) {
+                    self.window += 1;
+                    self.ticks = 0;
+                }
+            }
+            return .fromNanoseconds(self.ns);
+        }
+    };
+    var timer: Timer = .{};
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Timer.now;
+    var api = try cuda.Api.open();
+    defer api.close();
+    const Auto = cuda.Auto(Layer);
+    var cache: Auto.Cache = .{};
+    var runner: Auto = .{};
+    defer runner.deinit();
+    const input: [Layer.input_len]f32 = @splat(1);
+    const weights: [Layer.param_len]f32 = @splat(1);
+    try runner.init(.{ .userdata = &timer, .vtable = &vtable }, &api, &weights, &input, &cache, .{ .confirmation_ns = 4937 });
+    const d = runner.decision;
+    try expect(timer.window == 6 and d.paired_transfers and d.useStaging());
+    try expect(d.direct_ns == 12 and d.staged_ns == 10);
+    try expect(d.direct_samples == 27 + 90 and d.staged_samples == 27 + 84);
+}
+
 test "mapped transfer calibration, staged CUDA cache hits and fallback respect policy and current buffers" {
     const Layer = ml.compile(.{ .rows = 8, .cols = 128 }, &.{
         .{ .matmul = .{ .rows = 128, .cols = 128 } }, .{ .bias = 128 }, .relu,

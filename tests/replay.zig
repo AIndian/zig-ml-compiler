@@ -294,7 +294,9 @@ test "staged replay rolls back failed creation and keeps results private after f
         try std.testing.expect(req.staged_graph == null);
         hooks.graphs = api.graphs;
         hooks.graphs.?.cudaGraphExecDestroy = Fault.destroy;
+        if (!timed) hooks.graphs.?.cudaEventRecordWithFlags = null;
         try req.enableStagedReplay(8);
+        try std.testing.expect(req.staged_graph.?.captured_done == timed);
         var y = [_]f32{-1};
         if (timed) {
             hooks.cudaEventSynchronize = Fault.failEvent;

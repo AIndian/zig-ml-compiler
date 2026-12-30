@@ -16,7 +16,11 @@ pub const DeviceBuffer = struct {
 pub fn Request(comptime Model: type) type {
     return struct {
         const Self = @This();
-        pub const queue_width = 8;
+        /// Packed layers have just one node per inference. Amortize their
+        /// launch cost without tripling graph size for multi-node plans.
+        pub fn queueWidth(self: *const Self) u8 {
+            return if (self.model.usesDense128()) 24 else 8;
+        }
         const Transfers = struct {
             input: []const f32,
             output: []f32,
@@ -32,6 +36,7 @@ pub fn Request(comptime Model: type) type {
             input: []f32,
             output: []f32,
             kernels: TransferKernels,
+            captured_done: bool,
             exec: *anyopaque,
         };
         const MappedOutput = struct {
@@ -240,7 +245,7 @@ pub fn Request(comptime Model: type) type {
                     try self.launchGraph();
                 } else {
                     self.queued_calls += 1;
-                    if (self.queued_calls == queue_width) {
+                    if (self.queued_calls == self.queueWidth()) {
                         try self.launchExec(exec, "queuedReplay");
                         self.queued_calls = 0;
                     }
@@ -298,7 +303,7 @@ pub fn Request(comptime Model: type) type {
         /// Capture each complete dispatch, including all cuBLASLt products,
         /// pointwise operations and exported tensors on the same stream.
         /// Each begin/finish group submits the first call immediately, then
-        /// replays eight consecutive calls at a time. Only finish() guarantees
+        /// replays queueWidth() consecutive calls. Only finish() guarantees
         /// completion. Use ordinary replay when submitting other stream work
         /// outside this request between calls.
         pub fn enableQueuedReplay(self: *Self) !void {
@@ -308,7 +313,7 @@ pub fn Request(comptime Model: type) type {
             if (self.queued_exec != null) return;
             self.state = .idle;
             self.output_ready = false;
-            self.queued_exec = try self.captureGraph(.resident, queue_width);
+            self.queued_exec = try self.captureGraph(.resident, self.queueWidth());
         }
 
         /// Capture a second graph whose packed kernel writes directly to a
@@ -382,7 +387,13 @@ pub fn Request(comptime Model: type) type {
             var kernels = try TransferKernels.init(self.api, d, input, output);
             errdefer kernels.deinit(self.api);
             const exec = try self.captureGraph(.{ .staged = &kernels }, 1);
-            self.staged_graph = .{ .input = input, .output = output, .kernels = kernels, .exec = exec };
+            self.staged_graph = .{
+                .input = input,
+                .output = output,
+                .kernels = kernels,
+                .exec = exec,
+                .captured_done = self.api.graphs.?.cudaEventRecordWithFlags != null,
+            };
         }
 
         /// A synchronous prediction with a timed GPU span. Both CPU copies
@@ -403,12 +414,11 @@ pub fn Request(comptime Model: type) type {
             if (input.len != staged.input.len or output.len != staged.output.len) return error.BufferSizeMismatch;
             @memcpy(staged.input, input);
             if (timed) try self.begin() else self.state = .recording;
-            self.launchExec(staged.exec, "stagedReplay") catch |err| {
-                self.abort();
-                return err;
-            };
-            try self.finish();
-            if (!timed) self.state = .idle;
+            errdefer self.abort();
+            try self.launchExec(staged.exec, "stagedReplay");
+            if (!staged.captured_done) try self.diagnostic.runtime(self.api.cudaEventRecord(self.done, self.stream));
+            try self.diagnostic.runtime(self.api.cudaEventSynchronize(self.done));
+            self.state = if (timed) .completed else .idle;
             self.input_ready = true;
             self.output_ready = true;
             @memcpy(output, staged.output);
@@ -447,8 +457,10 @@ pub fn Request(comptime Model: type) type {
         /// it before releasing the binding, preserving the active group.
         pub fn unbindTransfers(self: *Self) void {
             if (self.bound_graph) |graph| {
-                if (self.state == .recording and self.api.cudaStreamSynchronize(self.stream) != 0)
-                    self.abort();
+                if (self.state == .recording) {
+                    self.diagnostic.operation = "unbindTransfers";
+                    self.diagnostic.runtime(self.api.cudaStreamSynchronize(self.stream)) catch self.abort();
+                }
                 _ = self.api.graphs.?.cudaGraphExecDestroy(graph.exec);
                 self.bound_graph = null;
             }
@@ -490,7 +502,8 @@ pub fn Request(comptime Model: type) type {
             for (0..count) |_| try self.dispatch(self.input, output);
             if (target == .staged) try target.staged.download(self.api, self.diagnostic, self.stream, self.output);
             if (target == .transfers) try self.copy(target.transfers.output.ptr, self.output, target.transfers.output.len, abi.cudaMemcpyDeviceToHost);
-            if (target == .timed) try self.recordExternal(self.done);
+            if (target == .timed or (target == .staged and self.api.graphs.?.cudaEventRecordWithFlags != null))
+                try self.recordExternal(self.done);
         }
 
         fn recordExternal(self: *Self, event: Handle) !void {

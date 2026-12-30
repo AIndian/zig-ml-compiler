@@ -224,7 +224,7 @@ test "residual128 borrows the caller's input and output even with replay enabled
     try std.testing.expectEqualSlices(f32, &x, &y);
 }
 
-test "queued replay captures eight kernels and preserves order across all enqueue forms" {
+test "packed replay captures 24 kernels and preserves order across all enqueue forms" {
     try checkQueuedReplay(true);
 }
 
@@ -258,7 +258,7 @@ fn checkQueuedReplay(use_packed: bool) !void {
             return kernel(f, gx, gy, gz, bx, by, bz, shared, stream, args, extra);
         }
         fn launchGraph(exec: Handle, stream: Handle) callconv(.c) c_int {
-            note(if (exec == batch) '8' else '1');
+            note(if (exec == batch) 'B' else '1');
             return graph(exec, stream);
         }
         fn recordEvent(e: Handle, stream: Handle) callconv(.c) c_int {
@@ -312,7 +312,8 @@ fn checkQueuedReplay(use_packed: bool) !void {
     try req.enableQueuedReplay();
     // One packed launch or two pointwise launches after each library
     // product (bias with ReLU, then the residual add).
-    try Trace.check(if (use_packed) "KKKKKKKK" else "KKKKKKKKKKKKKKKK");
+    try expect(req.queueWidth() == @as(u8, if (use_packed) 24 else 8));
+    try Trace.check(if (use_packed) "KKKKKKKKKKKKKKKKKKKKKKKK" else "KKKKKKKKKKKKKKKK");
     try std.testing.expectError(error.NotCompleted, req.elapsedNs());
     try std.testing.expectError(error.OutputNotReady, req.download(&y));
     try req.begin();
@@ -322,7 +323,7 @@ fn checkQueuedReplay(use_packed: bool) !void {
     for (0..7) |_| try req.enqueue();
     try Trace.check("");
     for (0..42) |_| try req.enqueue();
-    try Trace.check("888888");
+    try Trace.check(if (use_packed) "BB" else "BBBBBB");
     try req.finish();
     try Trace.check("1E");
     try req.download(&y);
@@ -341,9 +342,9 @@ fn checkQueuedReplay(use_packed: bool) !void {
     for (0..3) |_| try req.enqueue();
     try req.enqueueDevice(.{ .ptr = other.input.?, .len = x.len }, .{ .ptr = other.output.?, .len = y.len });
     try Trace.check(if (use_packed) "111K" else "111KK");
-    for (0..8) |_| try req.enqueue();
+    for (0..req.queueWidth()) |_| try req.enqueue();
     try req.finish();
-    try Trace.check("8E");
+    try Trace.check("BE");
     try std.testing.expectEqualSlices(f32, &changed, &y);
     @memset(&y, 0);
     try req.download(&y);
@@ -356,10 +357,10 @@ fn checkQueuedReplay(use_packed: bool) !void {
     try req.begin();
     try req.enqueue();
     try d.runtime(api.cudaMemsetAsync(req.output, 0, y.len * @sizeOf(f32), req.stream));
-    for (0..8) |_| try req.enqueue();
+    for (0..req.queueWidth()) |_| try req.enqueue();
     try req.finish();
     try req.download(&y);
-    try Trace.check("UE18ED");
+    try Trace.check("UE1BED");
     for (y) |v| try expect(v == 130);
 }
 
@@ -415,7 +416,7 @@ test "queued replay requires FP32 and real inputs, allows capture retry and drai
             try req.upload(&x);
             try req.begin();
             try req.enqueue();
-            for (0..7) |_| try req.enqueue();
+            for (0..req.queueWidth() - 1) |_| try req.enqueue();
             api.graphs.?.cudaGraphLaunch = Fault.reject;
             defer api.graphs.?.cudaGraphLaunch = graphs.cudaGraphLaunch;
             if (full) {

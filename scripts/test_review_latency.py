@@ -86,6 +86,14 @@ class ReviewLatency(unittest.TestCase):
         with patch.object(review, "series", side_effect=[base, old, tied]), redirect_stdout(StringIO()):
             self.assertTrue(review.review([]))
 
+    def test_changed_reference_rejected_before_scoring(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / review.BASE[0].name
+            path.write_bytes(b"{}")
+            with patch.dict(review.REFERENCES, {path: review.REFERENCES[review.BASE[0]]}):
+                with self.assertRaisesRegex(ValueError, "changed reference file"):
+                    review.series([path] * 3, set())
+
     def test_enforce_is_opt_in(self):
         with patch.object(review, "review", return_value=False):
             review.main(["1", "2", "3"])

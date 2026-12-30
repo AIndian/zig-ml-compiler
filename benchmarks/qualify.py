@@ -158,10 +158,14 @@ def validate_case(row, case, rep, balanced=False):
         require(type(row["dense128"]) is bool and
                 (not row["dense128"] or (eligible_dense128(case, width128) or residual) and row["workspace_bytes"] == 0),
                 "invalid dense128 dispatch")
+    captured = "captured_completion" in row
     if width128:
         mapped = row["mapped_output_bytes"]
-        expected = 4 * m * n if kind == "sweep" and m <= 4 and row.get("dense128") else 0
+        expected = 4 * m * n if not captured and kind == "sweep" and m <= 4 and row.get("dense128") else 0
         require("dense128" in row and type(mapped) is int and mapped == expected, "invalid mapped output bytes")
+    if captured:
+        require("timed_replay" in row and "staged_bytes" in row and
+                row["captured_completion"] is (row["staged_bytes"] != 0), "invalid captured completion")
     if "staged_bytes" in row or "registered_bytes" in row:
         size = 4 * m * (k + n)
         require(row.get("replay") is True and type(row.get("staged_bytes")) is int
@@ -173,8 +177,9 @@ def validate_case(row, case, rep, balanced=False):
         require(row.get("replay") is True and type(row["timed_replay"]) is bool
                 and row["timed_replay"] is row.get("dense128"), "invalid timed replay")
     if "queued_width" in row:
+        width = 24 if captured and row.get("dense128") else 8
         require(row.get("replay") is True and row.get("queued_replay") is True
-                and type(row["queued_width"]) is int and row["queued_width"] == 8,
+                and type(row["queued_width"]) is int and row["queued_width"] == width,
                 "invalid FP32 queued replay")
     elif "queued_replay" in row:
         require(row.get("replay") is True and type(row["queued_replay"]) is bool and
@@ -245,6 +250,16 @@ def validate_case(row, case, rep, balanced=False):
                         pilot = d[pilot_key]
                         require((pilot is None if disabled else type(pilot) is int and pilot > 0)
                                 and (count > 27 or pilot == d[time]), "inconsistent initial timing")
+        if captured:
+            require(has_pilot and type(d.get("paired_transfers")) is bool, "missing transfer confirmation")
+            pilots = [d[key] for key in initial if d[key] is not None]
+            cutoff = min(pilots) * 3 // 2
+            contenders = sum(p <= cutoff for p in pilots)
+            share = (50_000_000 if contenders == len(pilots) else 43_750_000) // contenders
+            paired = d["kernel_transfers"] and max(d["initial_staged_ns"], d["initial_direct_ns"]) <= min(cutoff, share // 3 // 27)
+            require(d["paired_transfers"] is paired and
+                    (not paired or all(30 <= d[key] <= 2046 for key in fields[1:])),
+                    "invalid paired transfer confirmation")
     latency = row.get("tune_latency", False)
     if "split_k_enabled" in row:
         require(row["split_k_enabled"] is latency, "invalid split-K policy")
@@ -301,6 +316,7 @@ def collect(zig, repetitions, balanced=False):
                 processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced, replay=True,
                 tune_latency=True, latency_windows=3, queued_replay=True, queued_width=8, split_k=True, adaptive_submission=True,
                 tail_tuning=True, width128=True, compact_weights=True, kernel_transfers=True, timed_replay=True,
+                captured_completion=True, packed_queue_width=24,
                 gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
@@ -326,6 +342,7 @@ def collect(zig, repetitions, balanced=False):
                     require("queued_width" in row, "missing FP32 queued replay width")
                     require("staged_bytes" in row, "missing host transfer sizes")
                     require("timed_replay" in row, "missing timed replay")
+                    require("captured_completion" in row, "missing captured completion")
                     if case[0] == "sweep":
                         require("cpu_compact" in row["decision"], "missing compact CPU weight flag")
                     if eligible_dense128(case, meta["width128"]):
@@ -417,6 +434,10 @@ def summarize(data, *, release=False):
     if "timed_replay" in meta:
         require(meta["timed_replay"] is True and meta.get("kernel_transfers") is True,
                 "invalid timed replay metadata")
+    if "captured_completion" in meta or "packed_queue_width" in meta:
+        require(meta.get("captured_completion") is True and meta.get("timed_replay") is True
+                and type(meta.get("packed_queue_width")) is int and meta["packed_queue_width"] == 24,
+                "invalid captured completion metadata")
     calls = 0
     for rep, run in enumerate(runs):
         require(run["round"] == rep and run["process_peak_bytes"] > 0, "invalid repetition or peak memory")
@@ -426,6 +447,8 @@ def summarize(data, *, release=False):
             require(("queued_width" in row) == ("queued_width" in meta), "inconsistent FP32 queued replay records")
             require(("staged_bytes" in row) == ("kernel_transfers" in meta), "inconsistent host transfer records")
             require(("timed_replay" in row) == ("timed_replay" in meta), "inconsistent timed replay records")
+            require(("captured_completion" in row) == ("captured_completion" in meta),
+                    "inconsistent captured completion records")
             require(("split_k_enabled" in row) == ("split_k" in meta), "inconsistent split-K records")
             require(("submission" in row) == ("adaptive_submission" in meta), "inconsistent submission records")
             require(("tail_tuning" in row) == ("tail_tuning" in meta), "inconsistent tail tuning records")

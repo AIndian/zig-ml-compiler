@@ -2,6 +2,7 @@
 import argparse
 from collections import defaultdict
 from contextlib import redirect_stdout
+import hashlib
 from io import StringIO
 import json
 from pathlib import Path
@@ -18,6 +19,16 @@ else:
 ROOT = Path(__file__).resolve().parent
 BASE = [ROOT / f"v1.0-narrow-confirm{i}.json" for i in range(1, 4)]
 PREVIOUS = [ROOT / f"v1.0-auto95-{i}.json" for i in range(1, 4)]
+# A revision label and the same count of flags can survive a changed sample.
+# Pin the six tracked files which define the limits and original workload set.
+REFERENCES = {
+    BASE[0]: "74a245e80e6d7451f74f46c56e69e331ca45d092367be3df2e3f0222b5e53456",
+    BASE[1]: "344fe0cd4a3b193e91929e960dbf016dc9bb049dbfed8f98d305bab3a1cb524c",
+    BASE[2]: "81ba04fa84beb2ab9bd6d3bcc45b4ee2209f83826ef0c557c0ab01ec989193de",
+    PREVIOUS[0]: "20c0c252bd82c679706dd4d21c8c1027e8c5f885af42d014dde7de6897a5f350",
+    PREVIOUS[1]: "a213d6db5453aad12cc315407e03cf3d668783be24f68302641db34d252aca4f",
+    PREVIOUS[2]: "7b6c4c4134da9e875fe4d509b33f8b28509d33051e00592392ec46b2bec82297",
+}
 
 
 def score(data, seen):
@@ -45,7 +56,11 @@ def series(paths, seen):
     pool = defaultdict(list)
     perfect = True
     for path in paths:
-        data = json.loads(path.read_bytes(), object_pairs_hook=check_streak.unique_fields)
+        raw = path.read_bytes()
+        if path in REFERENCES:
+            digest = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+            qualify.require(digest == REFERENCES[path], f"changed reference file {path.name}")
+        data = json.loads(raw, object_pairs_hook=check_streak.unique_fields)
         env = check_streak.environment(data)
         if expected is None:
             expected = env

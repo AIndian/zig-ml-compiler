@@ -43,6 +43,8 @@ pub const Decision = struct {
     cpu_samples: usize = 0,
     direct_samples: usize = 0,
     staged_samples: usize = 0,
+    /// Three interleaved windows when both GPU routes compete.
+    paired_transfers: bool = false,
     /// Host bytes used to measure the CUDA candidate, even if CPU won.
     pinned_bytes: usize = 0,
     /// The staged calibration used a pair of mapped copy kernels.
@@ -75,7 +77,7 @@ pub fn Auto(comptime Model: type) type {
         const Panels = cpu_layout.Panels(Model);
         const Compact = if (cpu_layout.native_compact) cpu_layout.CompactPanels(Model) else void;
         const Path = enum { cpu, direct, pinned };
-        const Key = struct { info: ctx.Info, options: Options, replay: bool, compact: bool, mapping: bool };
+        const Key = struct { info: ctx.Info, options: Options, replay: bool, compact: bool, mapping: bool, external_events: bool };
         pub const Cache = struct {
             pub const compiled_model = Model;
             key: ?Key = null,
@@ -128,7 +130,14 @@ pub fn Auto(comptime Model: type) type {
             // Different caller weights can require a full-size CPU panel.
             const compact = Compact != void and options.compact_weights and
                 @sizeOf(Compact) <= options.cpu_pack_limit and Compact.canPack(self.params);
-            const key: Key = .{ .info = info, .options = options, .replay = options.replay and api.graphs != null, .compact = compact, .mapping = api.mapping != null };
+            const key: Key = .{
+                .info = info,
+                .options = options,
+                .replay = options.replay and api.graphs != null,
+                .compact = compact,
+                .mapping = api.mapping != null,
+                .external_events = api.graphs != null and api.graphs.?.cudaEventRecordWithFlags != null,
+            };
             const hit = cache.key != null and std.meta.eql(cache.key.?, key);
             if (!hit) cache.clear();
             if (!hit and sample == null) return;
@@ -330,14 +339,54 @@ pub fn Auto(comptime Model: type) type {
                 (budget - reserve) / contenders,
                 if (excluded != 0) reserve / excluded else 0,
             };
+            // A stall late in a long block can reverse the transfer choice.
+            // Compare the two routes in three shorter pairs using the same
+            // time and sample budgets. Keep the CPU and rechecks separate.
+            const direct_i = @backingInt(Path.direct);
+            const pinned_i = @backingInt(Path.pinned);
+            const rounds = 3;
+            const slice = shares[0] / rounds;
+            const paired = self.request.?.staged_graph != null and slice != 0 and
+                @max(pilot[direct_i], pilot[pinned_i]) <= @min(cutoff, slice / initial);
+            if (paired) {
+                var windows: [3][rounds]u64 = undefined;
+                const gpu_paths = [_]Path{ .pinned, .direct };
+                for (0..rounds) |round| {
+                    for (gpu_paths) |path| {
+                        const i = @backingInt(path);
+                        var recent: [127]u64 = undefined;
+                        var used: usize = 0;
+                        const start = clock.now(io);
+                        while (used < (2047 - initial) / rounds) {
+                            const before = clock.now(io);
+                            try self.predict(path, sample, scratch, expected, output, staged);
+                            const end = clock.now(io);
+                            recent[used % recent.len] = @intCast(before.durationTo(end).toNanoseconds());
+                            used += 1;
+                            if (start.durationTo(end).toNanoseconds() >= slice) break;
+                        }
+                        counts[i] += used;
+                        const window = recent[0..@min(used, recent.len)];
+                        std.mem.sort(u64, window, {}, std.sort.asc(u64));
+                        windows[i][round] = window[window.len / 2];
+                    }
+                    if (!valid(expected, output) or !valid(expected, staged.?)) return .{ .reason = .invalid_output };
+                }
+                for (gpu_paths) |path| {
+                    const i = @backingInt(path);
+                    std.mem.sort(u64, &windows[i], {}, std.sort.asc(u64));
+                    medians[i] = windows[i][rounds / 2];
+                }
+            }
             // Compare excluded candidates only with measured contenders.
             // A second stale pilot must never suppress a necessary recheck.
-            var best_confirmed: u64 = std.math.maxInt(u64);
+            var best_confirmed: u64 = if (paired) @min(medians[direct_i], medians[pinned_i]) else std.math.maxInt(u64);
             for (shares, 0..) |share, round| {
                 if (share == 0) continue;
                 const recheck = round == 1;
                 var recent: [127]u64 = undefined;
                 for (paths) |path| {
+                    if (paired and path != .cpu) continue;
                     const i = @backingInt(path);
                     if ((pilot[i] > cutoff) != recheck or pilot[i] > share / initial) continue;
                     if (recheck and pilot[i] > best_confirmed) continue;
@@ -381,6 +430,7 @@ pub fn Auto(comptime Model: type) type {
                 .cpu_samples = counts[@backingInt(Path.cpu)],
                 .direct_samples = counts[@backingInt(Path.direct)],
                 .staged_samples = counts[@backingInt(Path.pinned)],
+                .paired_transfers = paired,
             };
         }
 

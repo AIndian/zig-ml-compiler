@@ -166,6 +166,25 @@ class Matrix(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "host transfer records"):
             qualify.summarize(data)
 
+    def test_captured_staging_and_paired_confirmation_follow_the_recorded_pilot(self):
+        data = self.width_matrix()
+        for i in (2, 6, 12):
+            row = data["runs"][0]["rows"][i]
+            c = row["case"]
+            size = 4 * c["m"] * (c["k"] + c["n"])
+            paired = size >= 8192
+            row.update(queued_width=24 if row["dense128"] else 8, queued_replay=True, timed_replay=row["dense128"],
+                       staged_bytes=size, registered_bytes=0, mapped_output_bytes=0, captured_completion=True)
+            d = row["decision"]
+            d.update(kernel_transfers=paired, pinned_bytes=size, direct_ns=3, staged_ns=2,
+                     initial_cpu_ns=2, initial_direct_ns=3, initial_staged_ns=2,
+                     cpu_samples=50, direct_samples=50, staged_samples=50, paired_transfers=paired)
+            qualify.validate_case(row, qualify.CASES[i], 0)
+            for invalid in (dict(queued_width=8 if row["dense128"] else 24), dict(captured_completion=False),
+                            dict(decision=d | dict(paired_transfers=not paired))):
+                with self.assertRaises(ValueError):
+                    qualify.validate_case(row | invalid, qualify.CASES[i], 0)
+
     def test_full_queued_replay_checks_ordinary_and_packed_records(self):
         data = self.width_matrix()
         data["metadata"]["queued_width"] = 8
