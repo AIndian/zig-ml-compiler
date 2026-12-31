@@ -69,8 +69,8 @@ def latency_case(case, extended=False):
     return (kind in ("large", "sweep") and 2**29 <= m*k*n < 2**32) or (extended and extra_parts(case) != 0)
 
 
-def validate_submission(record, expected, burst=False):
-    if not expected:
+def validate_submission(record, expected, burst=False, guarded=False):
+    if not expected and not guarded:
         require(record is None, "unexpected adaptive submission")
         return
     fields = {"local_calls", "worker_calls", "switches", "slow_starts"}
@@ -89,6 +89,25 @@ def validate_submission(record, expected, burst=False):
         early = min(completed, record["slow_starts"] - 2 * switches)
         require(workers >= maximum * completed - (maximum - 1) * early,
                 "incomplete submission bursts")
+
+
+def validate_guard(row, case, total):
+    limit = 26500 if row["timed_replay"] else 37000 if case[0] == "sweep" and extra_parts(case) else 0
+    require(type(row.get("guard_ns")) is int and row["guard_ns"] == limit and "guard" in row,
+            "incorrect resident guard budget")
+    guard = row["guard"]
+    if not limit:
+        require(guard is None, "unexpected resident guard")
+        return False, 0
+    fields = {"local_calls", "slow_calls", "trips", "recovery_calls", "remaining"}
+    require(isinstance(guard, dict) and guard.keys() == fields
+            and all(type(n) is int and n >= 0 for n in guard.values()), "invalid resident guard")
+    trips, remaining = guard["trips"], guard["remaining"]
+    require(guard["local_calls"] + guard["recovery_calls"] == total
+            and 5 * trips <= guard["slow_calls"] <= guard["local_calls"]
+            and guard["recovery_calls"] + remaining == 64 * trips and remaining <= 64,
+            "inconsistent resident guard totals")
+    return True, guard["recovery_calls"]
 
 
 def validate_tuning(row, latency):
@@ -225,12 +244,14 @@ def validate_case(row, case, rep, balanced=False):
     if "tail_tuning" in row:
         require(row["tail_tuning"] is latency_case(case, extended) and row.get("tune_latency") is row["tail_tuning"],
                 "invalid tail tuning policy")
-    if "submission" in row or "submission_threads" in row:
+    if "submission" in row or "submission_threads" in row or "guard_ns" in row or "guard" in row:
         # Only single resident calls use the helper. Each balanced block warms up separately.
-        expected = 1000 + row["warmups"] * schedule.count("resident") if latency_case(case) else 0
+        total = 1000 + row["warmups"] * schedule.count("resident")
+        guarded, recovery = validate_guard(row, case, total) if "guard_ns" in row or "guard" in row else (False, 0)
+        expected = total if latency_case(case) else recovery
         require("submission" in row and type(row.get("submission_threads")) is int
-                and row["submission_threads"] == (2 if expected else 1), "incorrect submission threads")
-        validate_submission(row["submission"], expected, burst=row.get("tail_tuning", False))
+                and row["submission_threads"] == (2 if guarded or expected else 1), "incorrect submission threads")
+        validate_submission(row["submission"], expected, burst=guarded or row.get("tail_tuning", False), guarded=guarded)
     for result in row["results"]:
         mode = result["mode"]
         group = 50 if mode == "queued" or (mode == "cpu" and m <= 3 and k < 128) else 1
@@ -254,6 +275,9 @@ def validate_case(row, case, rep, balanced=False):
             require("staged_bytes" in row and "direct_ns" in d and
                     d.get("kernel_transfers") is (row["staged_bytes"] >= 8192),
                     "inconsistent staged replay")
+        if "stream_transfers" in d:
+            require(type(d["stream_transfers"]) is bool and d["stream_transfers"] is d.get("kernel_transfers"),
+                    "invalid automatic stream wait")
         # Older snapshots recorded only the winning GPU time. Check both
         # routes when the runner reports independent transfer measurements.
         fields = ("cpu_samples", "direct_samples", "staged_samples")
@@ -359,6 +383,7 @@ def collect(zig, repetitions, balanced=False):
                 tune_latency=True, latency_windows=3, queued_replay=True, queued_width=8, split_k=True, adaptive_submission=True,
                 tail_tuning=True, width128=True, compact_weights=True, kernel_transfers=True, timed_replay=True,
                 captured_completion=True, packed_queue_width=24, auto_wide=True, extended_tuning=True,
+                stream_transfers=True, guarded_submission=True,
                 gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
@@ -387,10 +412,12 @@ def collect(zig, repetitions, balanced=False):
                     require("captured_completion" in row, "missing captured completion")
                     require("tiny" in row, "missing tiny dispatch")
                     require(row.get("extended_tuning") is True, "missing extended tuning")
+                    require("guard_ns" in row and "guard" in row, "missing resident guard")
                     if eligible_tiny(case):
                         meta.setdefault("tiny", row["tiny"])
                     if case[0] == "sweep":
                         require("tuned_wide" in row["decision"], "missing automatic wide tuning")
+                        require("stream_transfers" in row["decision"], "missing automatic stream wait")
                         require("cpu_compact" in row["decision"], "missing compact CPU weight flag")
                     if eligible_dense128(case, meta["width128"]):
                         meta.setdefault("dense128", row["dense128"])
@@ -485,6 +512,12 @@ def summarize(data, *, release=False):
         require(meta.get("captured_completion") is True and meta.get("timed_replay") is True
                 and type(meta.get("packed_queue_width")) is int and meta["packed_queue_width"] == 24,
                 "invalid captured completion metadata")
+    if "guarded_submission" in meta:
+        require(meta["guarded_submission"] is True and meta.get("extended_tuning") is True
+                and meta.get("timed_replay") is True, "invalid resident guard metadata")
+    if "stream_transfers" in meta:
+        require(meta["stream_transfers"] is True and meta.get("kernel_transfers") is True,
+                "invalid automatic stream metadata")
     if "extended_tuning" in meta:
         require(meta["extended_tuning"] is True and meta.get("auto_wide") is True,
                 "invalid extended tuning metadata")
@@ -510,8 +543,12 @@ def summarize(data, *, release=False):
             if case[0] == "sweep":
                 require(("tuned_wide" in row["decision"]) == ("auto_wide" in meta),
                         "inconsistent automatic wide tuning records")
+                require(("stream_transfers" in row["decision"]) == ("stream_transfers" in meta),
+                        "inconsistent automatic stream records")
             require(("split_k_enabled" in row) == ("split_k" in meta), "inconsistent split-K records")
             require(("submission" in row) == ("adaptive_submission" in meta), "inconsistent submission records")
+            require(("guard" in row) == ("guard_ns" in row) == ("guarded_submission" in meta),
+                    "inconsistent resident guard records")
             require(("tail_tuning" in row) == ("tail_tuning" in meta), "inconsistent tail tuning records")
             require(("extended_tuning" in row) == ("extended_tuning" in meta),
                     "inconsistent extended tuning records")

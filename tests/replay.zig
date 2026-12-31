@@ -781,3 +781,144 @@ test "failed capture and instantiation release the temporary graph and allow ret
     try req.download(&y);
     try same(f32, &.{42}, &y);
 }
+
+test "staged stream replay waits once, retains optional timing and never publishes a failed result" {
+    const Probe = struct {
+        const H = ?*anyopaque;
+        var original: *const cuda.Api = undefined;
+        var launches: usize = 0;
+        var records: usize = 0;
+        var events: usize = 0;
+        var streams: usize = 0;
+        var fail_next = false;
+
+        fn rejectCapture(_: H, _: H, _: c_uint) callconv(.c) c_int {
+            return 1;
+        }
+        fn launch(exec: H, stream: H) callconv(.c) c_int {
+            launches += 1;
+            return original.graphs.?.cudaGraphLaunch(exec, stream);
+        }
+        fn record(event: H, stream: H) callconv(.c) c_int {
+            records += 1;
+            return original.cudaEventRecord(event, stream);
+        }
+        fn waitEvent(event: H) callconv(.c) c_int {
+            events += 1;
+            return original.cudaEventSynchronize(event);
+        }
+        fn waitStream(stream: H) callconv(.c) c_int {
+            streams += 1;
+            const rc = original.cudaStreamSynchronize(stream);
+            if (!fail_next or rc != 0) return rc;
+            // Drain the real stream first. Let abort and teardown run normally.
+            fail_next = false;
+            return 709;
+        }
+    };
+    const Layer = ml.compile(.{ .rows = 1, .cols = 1 }, &.{.{ .matmul = .{ .rows = 1, .cols = 2 } }});
+    const bytes = (Layer.input_len + Layer.output_len) * @sizeOf(f32);
+    var api = try cuda.Api.open();
+    defer api.close();
+    Probe.original = &api;
+    var hooks = api;
+    var d: cuda.Diagnostic = .{};
+    var model = try cuda.prepare(&hooks, Layer.plan, &.{ 2, -3 }, .{}, &d);
+    defer model.deinit();
+    var req = try model.request(&d);
+    defer req.deinit();
+    defer hooks = api;
+    try fails(error.GraphNotCaptured, req.enableStagedStreamReplay(bytes));
+    try req.enableReplay();
+    hooks.graphs.?.cudaEventRecordWithFlags = Probe.rejectCapture;
+    try fails(error.StagingTooLarge, req.enableStagedStreamReplay(bytes - 1));
+    try req.enableStagedStreamReplay(bytes);
+    try req.enableStagedStreamReplay(bytes);
+    try fails(error.StagingModeMismatch, req.enableStagedReplay(bytes));
+    try std.testing.expect(req.staged_graph.?.stream_wait and !req.staged_graph.?.captured_done);
+    hooks.graphs.?.cudaGraphLaunch = Probe.launch;
+    hooks.cudaEventRecord = Probe.record;
+    hooks.cudaEventSynchronize = Probe.waitEvent;
+    hooks.cudaStreamSynchronize = Probe.waitStream;
+
+    var y: [2]f32 = undefined;
+    try req.runStaged(&.{2}, &y);
+    _ = try req.elapsedNs();
+    try same(f32, &.{ 4, -6 }, &y);
+    try std.testing.expect(Probe.launches == 1 and Probe.records == 2 and Probe.events == 1 and Probe.streams == 0);
+    @memset(req.staged_graph.?.output, std.math.nan(f32));
+    try req.runStagedSync(&.{-3}, &y);
+    try fails(error.NotCompleted, req.elapsedNs());
+    try same(f32, &.{ -6, 9 }, &y);
+    try std.testing.expect(Probe.launches == 2 and Probe.records == 2 and Probe.events == 1 and Probe.streams == 1);
+
+    Probe.fail_next = true;
+    try fails(error.CudaRuntimeFailure, req.runStagedSync(&.{5}, &y));
+    try same(f32, &.{ 10, -15 }, req.staged_graph.?.output);
+    try same(f32, &.{ -6, 9 }, &y);
+    try fails(error.RequestFailed, req.runStagedSync(&.{6}, &y));
+    try fails(error.RequestFailed, req.runStaged(&.{7}, &y));
+    try fails(error.RequestFailed, req.download(&y));
+    try std.testing.expect(Probe.launches == 3);
+}
+
+test "guarded resident uses a rolling eight-call window and returns to local replay after 64 calls" {
+    const Probe = struct {
+        const H = ?*anyopaque;
+        var original: *const cuda.Api = undefined;
+        var expected: H = null;
+        var launches: usize = 0;
+
+        fn launch(exec: H, stream: H) callconv(.c) c_int {
+            if (exec != expected) return 1;
+            launches += 1;
+            return original.graphs.?.cudaGraphLaunch(exec, stream);
+        }
+    };
+    const Layer = ml.compile(.{ .rows = 1, .cols = 2 }, &.{.{ .matmul = .{ .rows = 2, .cols = 2 } }});
+    var api = try cuda.Api.open();
+    defer api.close();
+    Probe.original = &api;
+    var hooks = api;
+    var d: cuda.Diagnostic = .{};
+    var model = try cuda.prepare(&hooks, Layer.plan, &.{ 2, 0, 0, 3 }, .{}, &d);
+    defer model.deinit();
+    for ([_]bool{ false, true }) |paired| {
+        var req = try model.request(&d);
+        defer req.deinit();
+        try req.enableReplay();
+        if (paired) try req.enableTimedReplay();
+        var resident: cuda.Resident(@TypeOf(req)) = .{};
+        try fails(error.NotInitialized, resident.runGuarded(0));
+        try resident.initBurst(&req, std.testing.io);
+        defer resident.deinit();
+        Probe.launches = 0;
+        hooks.graphs.?.cudaGraphLaunch = Probe.launch;
+        defer hooks.graphs.?.cudaGraphLaunch = api.graphs.?.cudaGraphLaunch;
+
+        // At call 9, the first slow call has aged out. Call 10 makes five
+        // in the last eight. Even a zero limit during recovery cannot rearm it.
+        var slow: usize = 0;
+        for (1..76) |i| {
+            const recovering = i > 10 and i <= 74;
+            const force = i % 2 == 1 or i >= 10;
+            if (force and !recovering) slow += 1;
+            Probe.expected = if (paired and !recovering) req.timed_exec else req.graph_exec;
+            const v: f32 = @floatFromInt(i);
+            try req.upload(&.{ v, -v });
+            try resident.runGuarded(if (force) 0 else std.math.maxInt(u64));
+            _ = try req.elapsedNs();
+            var y: [2]f32 = undefined;
+            try req.download(&y);
+            try same(f32, &.{ v * 2, -v * 3 }, &y);
+            try std.testing.expectEqual(i, Probe.launches);
+            const recovered = @min(i -| 10, 64);
+            try std.testing.expect(resident.guard.local_calls == i - recovered);
+            try std.testing.expect(resident.guard.slow_calls == slow);
+            try std.testing.expect(resident.guard.trips == @intFromBool(i >= 10));
+            try std.testing.expect(resident.guard.recovery_calls == recovered);
+            try std.testing.expect(resident.guard.remaining == (if (i < 10) 0 else 64 - recovered));
+            try std.testing.expect(resident.stats.local_calls + resident.stats.worker_calls == recovered);
+        }
+    }
+}

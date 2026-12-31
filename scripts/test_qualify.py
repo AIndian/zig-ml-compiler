@@ -179,6 +179,46 @@ class Matrix(unittest.TestCase):
                                            pinned_bytes=size, direct_ns=3, staged_ns=2)
         return data
 
+    def test_guard_requires_one_measurement_per_call_even_mid_recovery(self):
+        row = self.transfer_matrix()["runs"][0]["rows"][4]
+        case = qualify.CASES[4]
+        counters = dict(local_calls=0, worker_calls=0, slow_starts=0, switches=0)
+        guard = dict(local_calls=1020, slow_calls=200, trips=0, recovery_calls=0, remaining=0)
+        row.update(guard_ns=26500, guard=guard, submission_threads=2, submission=counters)
+        qualify.validate_case(row, case, 0)
+        guard.update(local_calls=940, trips=2, recovery_calls=80, remaining=48)
+        counters.update(local_calls=76, worker_calls=4, slow_starts=2, switches=1)
+        qualify.validate_case(row, case, 0)
+        for bad in (dict(guard_ns=37000), dict(guard=None), dict(guard=guard | dict(remaining=0)),
+                    dict(guard=guard | dict(local_calls=939)), dict(guard=guard | dict(slow_calls=9)),
+                    dict(guard=guard | dict(trips=True)), dict(submission_threads=1),
+                    dict(submission=counters | dict(local_calls=75))):
+            with self.assertRaises(ValueError):
+                qualify.validate_case(row | bad, case, 0)
+        short = dict(guard_ns=37000, guard=guard, timed_replay=False)
+        self.assertEqual(qualify.validate_guard(short, qualify.CASES[14], 1020), (True, 80))
+        with self.assertRaises(ValueError):
+            qualify.validate_guard(short, qualify.CASES[16], 1020)
+
+    def test_dedicated_stream_wait_matches_the_staged_candidate(self):
+        data = self.transfer_matrix()
+        data["metadata"]["stream_transfers"] = True
+        for run in data["runs"]:
+            for row in run["rows"]:
+                if row["case"]["kind"] == "sweep":
+                    row["decision"]["stream_transfers"] = row["decision"]["kernel_transfers"]
+        with redirect_stdout(StringIO()):
+            self.assertTrue(qualify.summarize(data, release=True))
+        for idx in (2, 4, 16):
+            row = data["runs"][0]["rows"][idx]
+            d = row["decision"]
+            for invalid in (not d["stream_transfers"], int(d["stream_transfers"])):
+                with self.assertRaisesRegex(ValueError, "automatic stream wait"):
+                    qualify.validate_case(row | dict(decision=d | dict(stream_transfers=invalid)), qualify.CASES[idx], 0)
+        del d["stream_transfers"]
+        with self.assertRaisesRegex(ValueError, "automatic stream records"):
+            qualify.summarize(data)
+
     def test_tiny_replay_and_fallback(self):
         for enabled in (True, False):
             data = self.transfer_matrix()

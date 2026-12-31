@@ -13,6 +13,14 @@ const Stats = struct {
     switches: usize = 0,
 };
 
+const Guard = struct {
+    local_calls: usize = 0,
+    slow_calls: usize = 0,
+    trips: usize = 0,
+    recovery_calls: usize = 0,
+    remaining: u8 = 0,
+};
+
 /// Keep both this object and the replay-enabled request at stable addresses
 /// until deinit. The caller owns the request between calls. Never use it
 /// concurrently. The supplied Io must support clocks and cross-thread waits.
@@ -31,6 +39,8 @@ pub fn Resident(comptime Request: type) type {
         remaining: u8 = 0,
         history: u8 = 0,
         stats: Stats = .{},
+        guard: Guard = .{},
+        local_history: u8 = 0,
 
         pub fn init(self: *Self, req: *Request, io: Io) !void {
             return self.initialize(req, io, 1);
@@ -107,6 +117,38 @@ pub fn Resident(comptime Request: type) type {
                     std.atomic.spinLoopHint();
                 }
                 if (start.durationTo(clock.now(self.io)).toNanoseconds() >= 100_000) return;
+            }
+        }
+
+        /// Prefer a single local launch. A majority of slow predictions in
+        /// eight calls distinguishes a sustained stall from periodic spikes.
+        /// Switch only future calls to adaptive submission for a bounded
+        /// interval. Never time out, retry or drop the current prediction.
+        pub fn runGuarded(self: *Self, limit_ns: u64) !void {
+            if (self.thread == null) return error.NotInitialized;
+            const state = &self.guard;
+            if (state.remaining > 0) {
+                try self.run();
+                state.remaining -= 1;
+                state.recovery_calls += 1;
+                return;
+            }
+            const before = clock.now(self.io);
+            if (self.req.timed_exec != null) {
+                try self.req.runTimedReplay();
+            } else {
+                try self.req.begin();
+                try self.req.enqueue();
+                try self.req.finish();
+            }
+            const slow = before.durationTo(clock.now(self.io)).toNanoseconds() > limit_ns;
+            state.local_calls += 1;
+            state.slow_calls += @intFromBool(slow);
+            self.local_history = (self.local_history << 1) | @as(u8, @intFromBool(slow));
+            if (@popCount(self.local_history) >= 5) {
+                state.trips += 1;
+                state.remaining = 64;
+                self.local_history = 0;
             }
         }
 

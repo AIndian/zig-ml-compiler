@@ -430,6 +430,7 @@ test "mapped transfer calibration, staged CUDA cache hits and fallback respect p
     try runner.init(io, &api, &weights, &input, &cache, options);
     const d = runner.decision;
     try expect(d.reason == .measured and d.replay and d.kernel_transfers and d.pinned_bytes == bytes);
+    try expect(d.stream_transfers);
     try expect(d.staged_samples == 27 and d.staged_ns.? > 0 and d.staged_ns == d.initial_staged_ns);
     try expect(d.cuda_ns == @min(d.direct_ns, d.staged_ns.?) and runner.staging == null);
     try expect((runner.request != null and runner.request.?.staged_graph != null) == d.useStaging());
@@ -445,6 +446,7 @@ test "mapped transfer calibration, staged CUDA cache hits and fallback respect p
     try expect(runner.decision.cache_hit and runner.decision.useStaging() and runner.staging == null);
     const req = &runner.request.?;
     try expect(req.staged_graph != null and req.bound_graph == null);
+    try expect(req.staged_graph.?.stream_wait and !req.staged_graph.?.captured_done);
     for ([_]f32{ 2, -1, 3 }) |v| {
         @memset(&input, v);
         @memset(&output, std.math.nan(f32));
@@ -458,6 +460,15 @@ test "mapped transfer calibration, staged CUDA cache hits and fallback respect p
     runner.deinit();
 
     // A cache hit must not silently switch to a different transfer graph.
+    var event_options = options;
+    event_options.stream_transfers = false;
+    var event_cache = cache;
+    try runner.init(io, &api, &weights, null, &event_cache, event_options);
+    try expect(!runner.decision.cache_hit and event_cache.key == null);
+    runner.deinit();
+    try runner.init(io, &api, &weights, &input, &event_cache, event_options);
+    try expect(runner.decision.kernel_transfers and !runner.decision.stream_transfers);
+    runner.deinit();
     const Fault = struct {
         fn noAlias(ptr: *?*anyopaque, _: ?*anyopaque, _: c_uint) callconv(.c) c_int {
             ptr.* = null;

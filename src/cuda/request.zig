@@ -29,7 +29,7 @@ pub fn Request(comptime Model: type) type {
             resident,
             timed,
             transfers: Transfers,
-            staged: *const TransferKernels,
+            staged: struct { kernels: *const TransferKernels, capture_done: bool },
             mapped: *anyopaque,
         };
         const StagedGraph = struct {
@@ -37,6 +37,7 @@ pub fn Request(comptime Model: type) type {
             output: []f32,
             kernels: TransferKernels,
             captured_done: bool,
+            stream_wait: bool,
             exec: *anyopaque,
         };
         const MappedOutput = struct {
@@ -368,12 +369,26 @@ pub fn Request(comptime Model: type) type {
         /// kernels and the complete model execute in one graph submission.
         /// The model always reads and writes its ordinary device buffers.
         pub fn enableStagedReplay(self: *Self, byte_limit: usize) !void {
+            try self.prepareStaging(byte_limit, false);
+        }
+
+        /// Reserve this request's stream for synchronous host predictions.
+        /// Skip completion nodes for callers that do not request event times.
+        /// A timed run still records both events outside the graph.
+        pub fn enableStagedStreamReplay(self: *Self, byte_limit: usize) !void {
+            try self.prepareStaging(byte_limit, true);
+        }
+
+        fn prepareStaging(self: *Self, byte_limit: usize, stream_wait: bool) !void {
             try self.ready();
             if (!self.replay_enabled) return error.GraphNotCaptured;
             const n = self.model.plan.input_len;
             const m = self.model.plan.output_len;
             if (n > byte_limit / 4 or m > byte_limit / 4 - n) return error.StagingTooLarge;
-            if (self.staged_graph != null) return;
+            if (self.staged_graph) |s| {
+                if (s.stream_wait != stream_wait) return error.StagingModeMismatch;
+                return;
+            }
             const mapping = self.api.mapping orelse return error.UnsupportedTransfers;
             var memory: Handle = null;
             const d = self.diagnostic;
@@ -386,13 +401,15 @@ pub fn Request(comptime Model: type) type {
             const output = values[n .. n + m];
             var kernels = try TransferKernels.init(self.api, d, input, output);
             errdefer kernels.deinit(self.api);
-            const exec = try self.captureGraph(.{ .staged = &kernels }, 1);
+            const capture_done = !stream_wait and self.api.graphs.?.cudaEventRecordWithFlags != null;
+            const exec = try self.captureGraph(.{ .staged = .{ .kernels = &kernels, .capture_done = capture_done } }, 1);
             self.staged_graph = .{
                 .input = input,
                 .output = output,
                 .kernels = kernels,
                 .exec = exec,
-                .captured_done = self.api.graphs.?.cudaEventRecordWithFlags != null,
+                .captured_done = capture_done,
+                .stream_wait = stream_wait,
             };
         }
 
@@ -402,8 +419,7 @@ pub fn Request(comptime Model: type) type {
             try self.predictStaged(input, output, true);
         }
 
-        /// Use only the completion event. The caller needs a result, not a
-        /// timing span. This also avoids synchronizing unrelated later work.
+        /// Wait on the completion event or the dedicated stream, as prepared.
         pub fn runStagedSync(self: *Self, input: []const f32, output: []f32) !void {
             try self.predictStaged(input, output, false);
         }
@@ -416,8 +432,13 @@ pub fn Request(comptime Model: type) type {
             if (timed) try self.begin() else self.state = .recording;
             errdefer self.abort();
             try self.launchExec(staged.exec, "stagedReplay");
-            if (!staged.captured_done) try self.diagnostic.runtime(self.api.cudaEventRecord(self.done, self.stream));
-            try self.diagnostic.runtime(self.api.cudaEventSynchronize(self.done));
+            if (!timed and staged.stream_wait) {
+                self.diagnostic.operation = "cudaStreamSynchronize";
+                try self.diagnostic.runtime(self.api.cudaStreamSynchronize(self.stream));
+            } else {
+                if (!staged.captured_done) try self.diagnostic.runtime(self.api.cudaEventRecord(self.done, self.stream));
+                try self.diagnostic.runtime(self.api.cudaEventSynchronize(self.done));
+            }
             self.state = if (timed) .completed else .idle;
             self.input_ready = true;
             self.output_ready = true;
@@ -496,13 +517,13 @@ pub fn Request(comptime Model: type) type {
 
         fn recordGraph(self: *Self, target: Capture, count: usize) !void {
             if (target == .timed) try self.recordExternal(self.start);
-            if (target == .staged) try target.staged.upload(self.api, self.diagnostic, self.stream, self.input);
+            if (target == .staged) try target.staged.kernels.upload(self.api, self.diagnostic, self.stream, self.input);
             if (target == .transfers) try self.copy(self.input, target.transfers.input.ptr, target.transfers.input.len, abi.cudaMemcpyHostToDevice);
             const output = if (target == .mapped) target.mapped else self.output;
             for (0..count) |_| try self.dispatch(self.input, output);
-            if (target == .staged) try target.staged.download(self.api, self.diagnostic, self.stream, self.output);
+            if (target == .staged) try target.staged.kernels.download(self.api, self.diagnostic, self.stream, self.output);
             if (target == .transfers) try self.copy(target.transfers.output.ptr, self.output, target.transfers.output.len, abi.cudaMemcpyDeviceToHost);
-            if (target == .timed or (target == .staged and self.api.graphs.?.cudaEventRecordWithFlags != null))
+            if (target == .timed or (target == .staged and target.staged.capture_done))
                 try self.recordExternal(self.done);
         }
 

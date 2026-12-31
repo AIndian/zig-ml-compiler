@@ -51,7 +51,8 @@ def environment(data):
                                         compact, meta.get("queued_width"), meta.get("kernel_transfers"),
                                         meta.get("timed_replay"), meta.get("captured_completion"),
                                         meta.get("packed_queue_width"), meta.get("auto_wide"), meta.get("tiny"),
-                                        meta.get("extended_tuning")))
+                                        meta.get("extended_tuning"), meta.get("stream_transfers"),
+                                        meta.get("guarded_submission")))
 
 
 def check_samples(data, seen):

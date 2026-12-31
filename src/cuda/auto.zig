@@ -17,6 +17,8 @@ pub const Options = struct {
     pinned_limit: usize = 4 * 1024 * 1024,
     /// Allow mapped copy kernels for replay when both buffers fit.
     kernel_transfers: bool = true,
+    /// Use a stream wait for mapped copies on the runner's private stream.
+    stream_transfers: bool = true,
     /// Tune single wide FP32 products with enough workspace for split K.
     tune_wide: bool = true,
     /// Limit the CPU copy of weights in panel order. Zero keeps row-major weights.
@@ -56,6 +58,7 @@ pub const Decision = struct {
     pinned_bytes: usize = 0,
     /// The staged calibration used a pair of mapped copy kernels.
     kernel_transfers: bool = false,
+    stream_transfers: bool = false,
     /// Host bytes used to prepare the CPU candidate, even when CUDA wins.
     cpu_packed_bytes: usize = 0,
     /// The CPU candidate used lossless binary16 storage, with FP32 math.
@@ -237,7 +240,11 @@ pub fn Auto(comptime Model: type) type {
                 if (key.replay and key.mapping and options.kernel_transfers and @sizeOf(Staging) >= 8192 and
                     (!hit or cache.decision.kernel_transfers))
                 {
-                    request.enableStagedReplay(options.pinned_limit) catch |err| {
+                    const staging = if (options.stream_transfers)
+                        request.enableStagedStreamReplay(options.pinned_limit)
+                    else
+                        request.enableStagedReplay(options.pinned_limit);
+                    staging catch |err| {
                         if (err != error.UnsupportedTransfers) return err;
                         if (hit) {
                             cache.clear();
@@ -278,6 +285,7 @@ pub fn Auto(comptime Model: type) type {
             if (self.decision.reason == .measured and self.hasStaging()) {
                 self.decision.pinned_bytes = @sizeOf(Staging);
                 self.decision.kernel_transfers = self.request.?.staged_graph != null;
+                if (self.request.?.staged_graph) |graph| self.decision.stream_transfers = graph.stream_wait;
             }
             var selection: ?Selection = null;
             if (single_product and wide and self.decision.reason == .measured) {

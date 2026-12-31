@@ -172,7 +172,11 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
     } else if (staged_host) try req.enableStagedReplay(4 << 20);
     var resident: cuda.Resident(@TypeOf(req)) = .{};
     defer resident.deinit();
-    if (adaptive_submission) try resident.initBurst(&req, io);
+    // The trigger budgets come from the local single-call probe. They
+    // choose a submitter, never which measurements are counted.
+    const guard_ns: u64 = if (req.timed_exec != null) 26_500 else if (latency and !adaptive_submission) 37_000 else 0;
+    const helper = adaptive_submission or guard_ns != 0;
+    if (helper) try resident.initBurst(&req, io);
     const replay_prepare_ns = elapsed(io, replay_start);
 
     const Auto = cuda.Auto(Model);
@@ -241,9 +245,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
             }
             const start = clock.now(io);
             const calls = if (j < warm) 1 else group;
-            const adaptive = adaptive_submission and mode == .resident;
-            const timed_replay = mode == .resident and req.timed_exec != null;
-            const own_events = adaptive or timed_replay or (staged_host and mode == .host);
+            const own_events = (helper and mode == .resident) or (staged_host and mode == .host);
             if (gpu_time and !own_events) try req.begin();
             for (0..calls) |_| {
                 switch (mode) {
@@ -259,7 +261,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
                         std.mem.doNotOptimizeAway(y);
                     },
                     .host => if (staged_host) try req.runStaged(input, y) else try req.enqueueHost(input, y),
-                    .resident => if (adaptive) try resident.run() else if (timed_replay) try req.runTimedReplay() else try req.enqueue(),
+                    .resident => if (guard_ns != 0) try resident.runGuarded(guard_ns) else if (adaptive_submission) try resident.run() else try req.enqueue(),
                     .queued => try req.enqueue(),
                     .direct => {
                         if (s.kind != .large) unreachable;
@@ -286,8 +288,10 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .optimize = @tagName(@import("builtin").mode),
         .precision = "fp32",
         .threads = 1, // CPU inference stays single threaded.
-        .submission_threads = if (adaptive_submission) @as(u8, 2) else 1,
-        .submission = if (adaptive_submission) resident.stats else null,
+        .submission_threads = if (helper) @as(u8, 2) else 1,
+        .submission = if (helper) resident.stats else null,
+        .guard_ns = guard_ns,
+        .guard = if (guard_ns != 0) resident.guard else null,
         .warmups = if (smoke) @as(usize, 2) else warmups,
         .mode_order = order[0 .. blocks * modes.len],
         .open_ns = open_ns,
