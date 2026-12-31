@@ -23,7 +23,17 @@ pub const Report = struct {
     split_k_index: ?usize = null,
     /// A wider reduction, only when the four-part option also passed.
     split_k_five_index: ?usize = null,
+    /// Optional two-way square or narrow-tile candidate for shorter batches.
+    extra_split_index: ?usize = null,
+    extra_split_parts: u8 = 0,
     selected: usize = 0,
+
+    pub fn selectedParts(self: *const Report) u8 {
+        if (self.extra_split_index == self.selected) return self.extra_split_parts;
+        if (self.split_k_five_index == self.selected) return 5;
+        if (self.split_k_index == self.selected) return 4;
+        return 0;
+    }
 };
 
 fn supported(d: *ctx.Diagnostic, status: c_int) !bool {
@@ -40,18 +50,33 @@ pub fn canSplit(m: usize, k: usize, n: usize, limit: usize, comptime parts: usiz
         @min(m, n) <= k / 2 and m * n <= limit / (parts * @sizeOf(f32));
 }
 
-fn splitCandidate(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, base: abi.Algo, limit: usize, comptime parts: usize) !?abi.Heuristic {
+// cuBLASLt sees N by M. A 128 by 32 output tile fits a short batch.
+// Aim for ten partial tiles per 128 columns, spread over one or two
+// rows of blocks. A square product already has many independent blocks.
+pub fn extraSplitParts(m: usize, k: usize, n: usize, limit: usize) u8 {
+    if (k < 1024 or k % 128 != 0 or n % 128 != 0) return 0;
+    const parts: u8 = if (m == n and n == k)
+        2
+    else if (m >= 16 and m <= 64 and m % 16 == 0 and k >= 2048 and n >= 1024)
+        (if (m <= 32) @as(u8, 10) else 5)
+    else
+        return 0;
+    return if (m * n <= limit / (@as(usize, parts) * @sizeOf(f32))) parts else 0;
+}
+
+fn splitCandidate(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, base: abi.Algo, limit: usize, parts: u8) !?abi.Heuristic {
     const ext = api.split_k orelse return null;
     // K retains four-element alignment. cuBLASLt can handle an uneven
     // final partition when K is not divisible by five. Require AlgoCheck.
-    if (g.half or !canSplit(d.m, d.k, d.n, limit, parts)) return null;
+    if (g.half or parts == 0) return null;
 
     var algo = base;
+    const narrow = d.m <= 64;
     const settings = [_]struct { attr: c_int, value: u32 }{
-        .{ .attr = abi.CUBLASLT_ALGO_CONFIG_TILE_ID, .value = abi.CUBLASLT_MATMUL_TILE_128x128 },
+        .{ .attr = abi.CUBLASLT_ALGO_CONFIG_TILE_ID, .value = if (narrow) abi.CUBLASLT_MATMUL_TILE_128x32 else abi.CUBLASLT_MATMUL_TILE_128x128 },
         .{ .attr = abi.CUBLASLT_ALGO_CONFIG_SPLITK_NUM, .value = parts },
         .{ .attr = abi.CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, .value = abi.CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE },
-        .{ .attr = abi.CUBLASLT_ALGO_CONFIG_STAGES_ID, .value = abi.CUBLASLT_MATMUL_STAGES_8x4 },
+        .{ .attr = abi.CUBLASLT_ALGO_CONFIG_STAGES_ID, .value = if (narrow) abi.CUBLASLT_MATMUL_STAGES_8x5 else abi.CUBLASLT_MATMUL_STAGES_8x4 },
     };
     for (settings) |setting| {
         const rc = ext.cublasLtMatmulAlgoConfigSetAttribute(&algo, setting.attr, &setting.value, @sizeOf(u32));
@@ -92,8 +117,22 @@ pub fn choose(g: anytype, api: *const abi.Api, d: *ctx.Diagnostic, lt: Handle, w
     }
     if (report.count == 0) return error.UnsupportedAlgorithm;
     // Never displace the reference or increase the four-candidate bound.
-    const split = if (policy == .split_k) try splitCandidate(g, api, d, lt, selected[0].algo, limit, 4) else null;
-    const wider = if (split != null) try splitCandidate(g, api, d, lt, selected[0].algo, limit, 5) else null;
+    const split = if (policy == .split_k and canSplit(d.m, d.k, d.n, limit, 4)) try splitCandidate(g, api, d, lt, selected[0].algo, limit, 4) else null;
+    const wider = if (split != null and canSplit(d.m, d.k, d.n, limit, 5)) try splitCandidate(g, api, d, lt, selected[0].algo, limit, 5) else null;
+    const parts = if (policy == .split_k) extraSplitParts(d.m, d.k, d.n, limit) else 0;
+    const extra = if (parts != 0) try splitCandidate(g, api, d, lt, selected[0].algo, limit, parts) else null;
+    if (extra) |*candidate| {
+        // Keep both leading choices and the workspace-free fallback, if present.
+        var i = report.count;
+        if (i == max_candidates) {
+            i -= 1;
+            if (selected[i].workspaceSize == 0 and selected[i - 1].workspaceSize != 0) i -= 1;
+        }
+        selected[i] = candidate;
+        report.count = @max(report.count, i + 1);
+        report.extra_split_index = i;
+        report.extra_split_parts = parts;
+    }
     if (split) |*candidate| {
         const slots: usize = if (wider != null) 2 else 1;
         const i: usize = @min(report.count, max_candidates - slots);

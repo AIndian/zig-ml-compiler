@@ -10,7 +10,10 @@ const std = @import("std");
 
 pub const Gemm = struct {
     dense128_fn: Handle = null,
+    tiny_fn: Handle = null,
     rows: u32 = 0,
+    inner: u32 = 0,
+    cols: u32 = 0,
     op: Handle = null,
     w: Handle = null,
     x: Handle = null,
@@ -111,6 +114,12 @@ pub const Gemm = struct {
             var values = .{ x, w, y };
             const args = [_]Handle{ @ptrCast(&values[0]), @ptrCast(&values[1]), @ptrCast(&values[2]) };
             try d.driver(api.cuLaunchKernel(kernel, 8, g.rows, 1, 128, 1, 1, 0, stream, &args, null));
+            return;
+        }
+        if (g.tiny_fn) |kernel| {
+            var values = .{ x, w, y, g.inner };
+            const args = [_]Handle{ @ptrCast(&values[0]), @ptrCast(&values[1]), @ptrCast(&values[2]), &values[3] };
+            try d.driver(api.cuLaunchKernel(kernel, 1, 1, 1, g.cols, g.rows, 1, 0, stream, &args, null));
             return;
         }
         const alpha: f32 = 1;

@@ -28,13 +28,16 @@
     mul.wide.u32 %rowBytes, %row, 512;
     mul.wide.u32 %colBytes, %col, 4;
     add.u64 %bias, %w, %colBytes;
-    ld.global.f32 %b, [%bias+65536];
+    // Only the four lanes that store an output need epilogue operands.
+    // Keep all lanes active through the final shuffle.
+    setp.ne.u32 %skip, %part, 0;
+    @!%skip ld.global.f32 %b, [%bias+65536];
     add.u64 %out, %out, %rowBytes;
     add.u64 %out, %out, %colBytes;
     add.u64 %in, %in, %rowBytes;
     // Read X[row,col] before the dot to overlap its load with the products.
 //+ add.u64 %shortcut, %in, %colBytes;
-//+ ld.global.f32 %residual, [%shortcut];
+//+ @!%skip ld.global.f32 %residual, [%shortcut];
     mul.wide.u32 %offset, %part, 16;
     add.u64 %in, %in, %offset;
     mul.wide.u32 %offset, %index, 16;
@@ -76,7 +79,6 @@
     add.rn.f32 %acc, %acc, %peer;
     shfl.sync.bfly.b32 %peer, %acc, 4, 31, 0xffffffff;
     add.rn.f32 %acc, %acc, %peer;
-    setp.ne.u32 %skip, %part, 0;
     @%skip ret;
     add.rn.f32 %acc, %acc, %b;
     max.f32 %acc, %acc, 0f00000000;

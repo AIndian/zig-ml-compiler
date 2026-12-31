@@ -4,6 +4,7 @@ const ml = @import("ml");
 const cuda = ml.cuda;
 test {
     _ = @import("dense128.zig");
+    _ = @import("tiny.zig");
     _ = @import("replay.zig");
     _ = @import("optimization.zig");
 }

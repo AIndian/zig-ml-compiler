@@ -1,0 +1,62 @@
+// One N by M block, one thread per output. No padding or repacking.
+// Issue four independent pairs of loads before accumulating in K order.
+// All lanes agree on the tail predicates, including for K less than four.
+.version 8.0
+.target sm_75
+.address_size 64
+
+.visible .entry tiny(.param .u64 input, .param .u64 weights, .param .u64 output, .param .u32 features)
+{
+    .reg .u32 %row, %col, %n, %remaining, %index;
+    .reg .u64 %in, %w, %out, %stride, %bias;
+    .reg .f32 %x<4>, %v<4>, %acc, %b;
+    .reg .pred %p1, %p2, %p3, %more;
+    ld.param.u64 %in, [input];
+    ld.param.u64 %w, [weights];
+    ld.param.u64 %out, [output];
+    ld.param.u32 %remaining, [features];
+
+    mov.u32 %row, %tid.y;
+    mov.u32 %col, %tid.x;
+    mov.u32 %n, %ntid.x;
+    mul.lo.u32 %index, %row, %remaining;
+    mad.wide.u32 %in, %index, 4, %in;
+    mad.lo.u32 %index, %row, %n, %col;
+    mad.wide.u32 %out, %index, 4, %out;
+    mad.wide.u32 %w, %col, 4, %w;
+    mul.wide.u32 %stride, %n, 4;
+    mul.lo.u32 %index, %remaining, %n;
+    mad.wide.u32 %bias, %index, 4, %w;
+    ld.global.f32 %b, [%bias];
+
+    mov.f32 %acc, 0f00000000;
+features_loop:
+    setp.gt.u32 %p1, %remaining, 1;
+    setp.gt.u32 %p2, %remaining, 2;
+    setp.gt.u32 %p3, %remaining, 3;
+    setp.gt.u32 %more, %remaining, 4;
+    ld.global.f32 %x0, [%in];
+    ld.global.f32 %v0, [%w];
+    add.u64 %w, %w, %stride;
+    @%p1 ld.global.f32 %x1, [%in+4];
+    @%p1 ld.global.f32 %v1, [%w];
+    add.u64 %w, %w, %stride;
+    @%p2 ld.global.f32 %x2, [%in+8];
+    @%p2 ld.global.f32 %v2, [%w];
+    add.u64 %w, %w, %stride;
+    @%p3 ld.global.f32 %x3, [%in+12];
+    @%p3 ld.global.f32 %v3, [%w];
+    add.u64 %w, %w, %stride;
+    add.u64 %in, %in, 16;
+    fma.rn.f32 %acc, %x0, %v0, %acc;
+    @%p1 fma.rn.f32 %acc, %x1, %v1, %acc;
+    @%p2 fma.rn.f32 %acc, %x2, %v2, %acc;
+    @%p3 fma.rn.f32 %acc, %x3, %v3, %acc;
+    @%more sub.u32 %remaining, %remaining, 4;
+    @%more bra.uni features_loop;
+
+    add.rn.f32 %acc, %acc, %b;
+    max.f32 %acc, %acc, 0f00000000;
+    st.global.f32 [%out], %acc;
+    ret;
+}

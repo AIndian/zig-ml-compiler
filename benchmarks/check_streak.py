@@ -50,7 +50,8 @@ def environment(data):
                                         meta.get("adaptive_submission"), meta.get("tail_tuning"), meta.get("width128"),
                                         compact, meta.get("queued_width"), meta.get("kernel_transfers"),
                                         meta.get("timed_replay"), meta.get("captured_completion"),
-                                        meta.get("packed_queue_width"), meta.get("auto_wide")))
+                                        meta.get("packed_queue_width"), meta.get("auto_wide"), meta.get("tiny"),
+                                        meta.get("extended_tuning")))
 
 
 def check_samples(data, seen):

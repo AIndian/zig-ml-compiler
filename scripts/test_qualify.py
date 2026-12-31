@@ -106,6 +106,35 @@ class Matrix(unittest.TestCase):
                                          window_p95_ns=[[0, 0, 0], [8, 9, 7]])
         return data
 
+    def test_extended_tuning_checks_partitions_workspace_and_submission(self):
+        rows = self.tail_matrix()["runs"][0]["rows"]
+        for idx, parts in ((14, 10), (15, 5), (17, 2)):
+            case = qualify.CASES[idx]
+            row = rows[idx]
+            size = parts * case[1] * case[3] * 4
+            row.update(tune_latency=True, extended_tuning=True, split_k_enabled=True, tail_tuning=True,
+                       workspace_bytes=size, tuning=dict(count=2, selected=1, median_ns=[7, 5],
+                       workspace_bytes=[0, size], split_k_index=None, split_k_five_index=None,
+                       extra_split_index=1, extra_split_parts=parts, single_p95_ns=[0, 8],
+                       window_p95_ns=[[0, 0, 0], [8, 9, 7]]))
+            if case[0] == "sweep":
+                row["decision"].update(tuned_wide=True, split_parts=parts, workspace_bytes=size)
+                with self.assertRaisesRegex(ValueError, "automatic wide tuning"):
+                    qualify.validate_case(row | dict(decision=row["decision"] | dict(split_parts=4)), case, 0)
+                with self.assertRaisesRegex(ValueError, "submission threads"):
+                    qualify.validate_case(row | dict(submission_threads=2), case, 0)
+            qualify.validate_case(row, case, 0)
+            for bad in (dict(extra_split_index=0), dict(extra_split_index=2), dict(extra_split_parts=4),
+                        dict(extra_split_parts=True), dict(extra_split_index=None)):
+                with self.assertRaisesRegex(ValueError, "extra split|extended tuning"):
+                    qualify.validate_case(row | dict(tuning=row["tuning"] | bad), case, 0)
+            row["workspace_bytes"] -= 1
+            row["tuning"]["workspace_bytes"][1] -= 1
+            with self.assertRaisesRegex(ValueError, "extra split"):
+                qualify.validate_case(row, case, 0)
+            row["tuning"].update(extra_split_index=None, extra_split_parts=0)
+            qualify.validate_case(row, case, 0)
+
     def test_tail_tuning_requires_matching_metadata_and_rows(self):
         data = self.tail_matrix()
         meta = data["metadata"]
@@ -135,7 +164,7 @@ class Matrix(unittest.TestCase):
                 row["decision"]["dense128"] = packed
         return data
 
-    def test_kernel_transfers_validate_budgets_and_actual_graphs(self):
+    def transfer_matrix(self):
         data = self.width_matrix()
         data["metadata"].update(queued_width=8, kernel_transfers=True, timed_replay=True)
         for run in data["runs"]:
@@ -148,6 +177,32 @@ class Matrix(unittest.TestCase):
                 if c["kind"] == "sweep":
                     row["decision"].update(kernel_transfers=row["staged_bytes"] >= 8192,
                                            pinned_bytes=size, direct_ns=3, staged_ns=2)
+        return data
+
+    def test_tiny_replay_and_fallback(self):
+        for enabled in (True, False):
+            data = self.transfer_matrix()
+            data["metadata"]["tiny"] = enabled
+            for run in data["runs"]:
+                for row in run["rows"]:
+                    row["tiny"] = enabled and row["case"]["kind"] == "tiny" and row["case"]["m"] == 3
+                    if row["tiny"]:
+                        row.update(timed_replay=True, workspace_bytes=0)
+            with redirect_stdout(StringIO()):
+                self.assertTrue(qualify.summarize(data, release=True))
+            one, two = data["runs"][0]["rows"][:2]
+            with self.assertRaisesRegex(ValueError, "timed replay"):
+                qualify.validate_case(one | dict(timed_replay=not enabled), qualify.CASES[0], 0)
+            with self.assertRaisesRegex(ValueError, "tiny dispatch"):
+                qualify.validate_case(two | dict(tiny=True, timed_replay=True), qualify.CASES[1], 0)
+            with self.assertRaisesRegex(ValueError, "tiny dispatch"):
+                qualify.validate_case(one | dict(tiny=True, workspace_bytes=4), qualify.CASES[0], 0)
+            del one["tiny"]
+            with self.assertRaisesRegex(ValueError, "inconsistent tiny"):
+                qualify.summarize(data)
+
+    def test_kernel_transfers_validate_budgets_and_actual_graphs(self):
+        data = self.transfer_matrix()
         with redirect_stdout(StringIO()):
             self.assertTrue(qualify.summarize(data, release=True))
         rows = data["runs"][0]["rows"]

@@ -132,11 +132,13 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
     const start_gpu = clock.now(io);
     // Spend the single-call tuning budget on compute-heavy latency cases.
     // The sustained 4096 product still optimizes grouped throughput.
-    const latency = (s.kind == .large or s.kind == .sweep) and s.m * s.k * s.n >= 1 << 29 and s.m * s.k * s.n < 1 << 32;
+    const adaptive_submission = (s.kind == .large or s.kind == .sweep) and s.m * s.k * s.n >= 1 << 29 and s.m * s.k * s.n < 1 << 32;
+    const latency = adaptive_submission or (s.kind == .sweep and s.k >= 2048 and s.m >= 16 and s.m <= 64);
     var gpu = try cuda.prepare(api, Model.plan, params, .{
         .tune = s.kind == .large,
         .tune_latency = latency,
-        .workspace_limit = if (latency) 10 << 20 else 8 << 20,
+        .tiny = true,
+        .workspace_limit = if (adaptive_submission) 10 << 20 else 8 << 20,
     }, &d);
     defer gpu.deinit();
     var pins: cuda.Registration = .{};
@@ -158,7 +160,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
     // The first resident enqueue remains immediate. Each further group of
     // queueWidth() calls shares one submission, executing every full plan.
     try req.enableQueuedReplay();
-    if (gpu.usesDense128()) try req.enableTimedReplay();
+    if (gpu.usesDense128() or gpu.usesTiny()) try req.enableTimedReplay();
     // Stable, page-aligned large buffers can be registered once. Smaller
     // requests keep the caller's pageable buffers and include both CPU copies.
     const host_bytes = 4 * (Model.input_len + Model.output_len);
@@ -170,7 +172,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
     } else if (staged_host) try req.enableStagedReplay(4 << 20);
     var resident: cuda.Resident(@TypeOf(req)) = .{};
     defer resident.deinit();
-    if (latency) try resident.initBurst(&req, io);
+    if (adaptive_submission) try resident.initBurst(&req, io);
     const replay_prepare_ns = elapsed(io, replay_start);
 
     const Auto = cuda.Auto(Model);
@@ -239,7 +241,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
             }
             const start = clock.now(io);
             const calls = if (j < warm) 1 else group;
-            const adaptive = latency and mode == .resident;
+            const adaptive = adaptive_submission and mode == .resident;
             const timed_replay = mode == .resident and req.timed_exec != null;
             const own_events = adaptive or timed_replay or (staged_host and mode == .host);
             if (gpu_time and !own_events) try req.begin();
@@ -284,8 +286,8 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .optimize = @tagName(@import("builtin").mode),
         .precision = "fp32",
         .threads = 1, // CPU inference stays single threaded.
-        .submission_threads = if (latency) @as(u8, 2) else 1,
-        .submission = if (latency) resident.stats else null,
+        .submission_threads = if (adaptive_submission) @as(u8, 2) else 1,
+        .submission = if (adaptive_submission) resident.stats else null,
         .warmups = if (smoke) @as(usize, 2) else warmups,
         .mode_order = order[0 .. blocks * modes.len],
         .open_ns = open_ns,
@@ -299,6 +301,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .registered_bytes = pins.bytes,
         .staged_bytes = if (req.staged_graph != null) host_bytes else 0,
         .dense128 = gpu.usesDense128(),
+        .tiny = gpu.usesTiny(),
         .mapped_output_bytes = if (req.mapped_output) |mapped| mapped.values.len * 4 else 0,
         .residual128 = gpu.usesResidual128(),
         .first_cpu_ns = first_cpu,
@@ -306,6 +309,7 @@ fn run(comptime s: Case, round: usize, smoke: bool, balanced: bool, api: *const 
         .explicit_device_bytes = device_bytes,
         .workspace_bytes = gpu.workspace_bytes,
         .tune_latency = latency,
+        .extended_tuning = true,
         .tail_tuning = latency,
         .split_k_enabled = latency and (cuda.Options{}).split_k,
         .tuning = if (s.kind == .large or latency) gpu.products[0].tuning else null,

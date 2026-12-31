@@ -24,7 +24,7 @@ pub const Options = struct {
     /// Also compare single-call p95 for algorithms within 5% of the
     /// fastest grouped median. Implies tune and adds preparation work.
     tune_latency: bool = false,
-    /// Let latency tuning try four or five FP32 partial products when workspace fits.
+    /// Let latency tuning try shape-specific FP32 partial products when workspace fits.
     split_k: bool = true,
     /// Only the product operands change precision. Bias and results stay f32.
     precision: Precision = .fp32,
@@ -36,6 +36,8 @@ pub const Options = struct {
     dense128: bool = true,
     /// Also allow the packed kernel to add the original input after ReLU.
     residual128: bool = true,
+    /// Use one FP32 block for ReLU(XW + b) with M <= 32 and K, N <= 16.
+    tiny: bool = false,
 };
 
 // Keep the direct dense kernel free of extra loads, launch arguments and
@@ -70,25 +72,51 @@ fn prepareDense128(model: anytype, options: Options, d: *Diagnostic) !bool {
     d.select(p, 0);
     if (d.k != 128 or d.n != 128 or d.m > 256 or (residual and d.m > 64)) return false;
 
-    // A system without PTX compilation can still execute a library product.
-    // Decide before packing. Other driver errors must reach the caller.
+    const kernel = (try loadKernel(model, d, if (residual) &residual128_ptx else dense128_ptx, "dense128")) orelse return false;
+    model.products[0] = .{ .dense128_fn = kernel, .rows = @intCast(d.m), .fused = true };
+    model.fused_count = 1;
+    return true;
+}
+
+fn prepareTiny(model: anytype, options: Options, d: *Diagnostic) !bool {
+    const p = &model.plan;
+    if (p.steps.len == 0 or !options.tiny or !options.fuse or options.tune or options.tune_latency or
+        options.precision != .fp32 or !p.chain or p.kernel_count != 1) return false;
+    const step = p.steps[0];
+    if (step.kind != .matmul or step.lhs != 0 or step.weights != 0 or step.alpha != 1 or !step.relu) return false;
+    d.select(p, 0);
+    // The kernel reads bias immediately after the unmodified row-major weights.
+    if (d.m > 32 or d.k > 16 or d.n > 16 or step.bias != d.k * d.n or p.param_len != (d.k + 1) * d.n) return false;
+    const kernel = (try loadKernel(model, d, @embedFile("cuda/tiny.ptx"), "tiny")) orelse return false;
+    model.products[0] = .{
+        .tiny_fn = kernel,
+        .rows = @intCast(d.m),
+        .inner = @intCast(d.k),
+        .cols = @intCast(d.n),
+        .fused = true,
+    };
+    model.fused_count = 1;
+    return true;
+}
+
+// A system without PTX compilation can still execute a library product.
+// Decide before packing. Other driver errors must reach the caller.
+fn loadKernel(model: anytype, d: *Diagnostic, source: *const anyopaque, name: [*:0]const u8) !Handle {
     const api = model.api;
     var module: Handle = null;
-    const rc = api.cuModuleLoadData(&module, if (residual) &residual128_ptx else dense128_ptx);
+    const rc = api.cuModuleLoadData(&module, source);
     switch (rc) {
         abi.CUDA_ERROR_NO_BINARY_FOR_GPU,
         abi.CUDA_ERROR_JIT_COMPILER_NOT_FOUND,
         abi.CUDA_ERROR_UNSUPPORTED_PTX_VERSION,
         abi.CUDA_ERROR_JIT_COMPILATION_DISABLED,
-        => return false,
+        => return null,
         else => try d.driver(rc),
     }
     model.module = module;
     var kernel: Handle = null;
-    try d.driver(api.cuModuleGetFunction(&kernel, module, "dense128"));
-    model.products[0] = .{ .dense128_fn = kernel, .rows = @intCast(d.m), .fused = true };
-    model.fused_count = 1;
-    return true;
+    try d.driver(api.cuModuleGetFunction(&kernel, module, name));
+    return kernel orelse error.CudaDriverFailure;
 }
 
 // Output order is [feature group][column tile][lane][four adjacent features].
@@ -124,7 +152,8 @@ pub fn prepare(api: *const Api, plan: anytype, params: []const f32, options: Opt
     // cudaGetDevice and capability queries alone can leave it uninitialized.
     try d.runtime(api.cudaSetDevice(model.info.device));
     const dense128 = try prepareDense128(&model, options, d);
-    if (!dense128) try d.lt(api.cublasLtCreate(&model.lt));
+    const tiny = try prepareTiny(&model, options, d);
+    if (!dense128 and !tiny) try d.lt(api.cublasLtCreate(&model.lt));
     model.weights = try d.allocate(api, model.weights_bytes);
     if (model.weights != null) {
         var stream: Handle = null;
@@ -151,7 +180,7 @@ pub fn prepare(api: *const Api, plan: anytype, params: []const f32, options: Opt
         try d.runtime(api.cudaMemcpyAsync(model.weights, upload.ptr, model.weights_bytes, abi.cudaMemcpyHostToDevice, stream));
         try d.runtime(api.cudaStreamSynchronize(stream));
     }
-    if (dense128 or plan.steps.len == 0) return model;
+    if (dense128 or tiny or plan.steps.len == 0) return model;
     for (plan.steps[0..plan.kernel_count], 0..) |step, i| {
         d.select(&plan, i);
         if (@max(d.m, d.n, d.k) > std.math.maxInt(i32) or plan.slots[step.result].len > std.math.maxInt(u32))
@@ -202,6 +231,10 @@ pub fn Prepared(comptime Plan: type) type {
 
         pub fn usesDense128(self: *const Self) bool {
             return capacity != 0 and self.products[0].dense128_fn != null;
+        }
+
+        pub fn usesTiny(self: *const Self) bool {
+            return capacity != 0 and self.products[0].tiny_fn != null;
         }
 
         pub fn usesResidual128(self: *const Self) bool {

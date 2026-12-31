@@ -854,3 +854,88 @@ test "FP16 rounds both operands but preserves FP32 outputs, biases and graph rep
     bad[1] = 65536;
     try std.testing.expectError(error.HalfWeightOutOfRange, cuda.prepare(&api, Tiny.plan, &bad, .{ .precision = .fp16 }, &d));
 }
+
+test "latency tuning bounds extra FP32 splits for narrow batches and square products" {
+    const Plan = ml.GraphPlan(3);
+    const Gemm = @typeInfo(@FieldType(cuda.Prepared(Plan), "products")).array.child;
+    const Probe = struct {
+        threadlocal var original: *const cuda.Api = undefined;
+        threadlocal var attempted: bool = false;
+
+        fn configure(algo: *@FieldType(Gemm, "algorithm"), attr: c_int, value: ?*const anyopaque, size: usize) callconv(.c) c_int {
+            attempted = true;
+            return original.split_k.?.cublasLtMatmulAlgoConfigSetAttribute(algo, attr, value, size);
+        }
+    };
+    var api = try cuda.Api.open();
+    defer api.close();
+    Probe.original = &api;
+    var local = api;
+    if (local.split_k) |*ext| ext.cublasLtMatmulAlgoConfigSetAttribute = Probe.configure;
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 16, 64, 1024 }, [_]usize{ 2048, 2048, 1024 }, [_]u8{ 10, 5, 2 }) |rows, width, parts| {
+        const plan = try Plan.init(.{
+            .input = .{ .rows = rows, .cols = width },
+            .nodes = &.{
+                .{ .matmul = .{ .src = 0, .weights = .{ .rows = width, .cols = width } } },
+                .{ .bias = .{ .src = 1, .width = width } },
+                .{ .relu = 2 },
+            },
+            .outputs = &.{3},
+        }, .{});
+        const input = try alloc.alloc(f32, plan.input_len);
+        defer alloc.free(input);
+        const weights = try alloc.alloc(f32, plan.param_len);
+        defer alloc.free(weights);
+        const output = try alloc.alloc(f32, plan.output_len);
+        defer alloc.free(output);
+
+        // X = r + sign, W = (c + sign) / K. Opposite signs in the two
+        // halves cancel both cross terms, leaving r*c + 1 exactly in FP32.
+        const scale: f32 = @floatFromInt(width);
+        for (input, 0..) |*v, i| {
+            const r = @as(f32, @floatFromInt(i / width % 7)) - 3;
+            v.* = if (i % width < width / 2) r + 1 else r - 1;
+        }
+        const bias = weights[width * width ..];
+        for (bias, 0..) |*v, j| v.* = @as(f32, @floatFromInt(j % 5)) - 2;
+        for (weights[0 .. width * width], 0..) |*v, i| {
+            const c = @as(f32, @floatFromInt(i % width % 11)) - 5;
+            v.* = (if (i / width < width / 2) c + 1 else c - 1) / scale;
+        }
+
+        const bytes = plan.output_len * parts * @sizeOf(f32);
+        for ([_]cuda.Options{
+            .{ .tune_latency = true },
+            .{ .tune_latency = true, .split_k = false },
+            .{ .tune_latency = true, .workspace_limit = bytes - 1 },
+        }) |opts| {
+            Probe.attempted = false;
+            var d: cuda.Diagnostic = .{};
+            var model = try cuda.prepare(&local, plan, weights, opts, &d);
+            defer model.deinit();
+            try expect(Probe.attempted == (local.split_k != null and opts.split_k and opts.workspace_limit >= bytes));
+            const report = model.products[0].tuning;
+            try expect(report.count > 0 and report.count <= 4 and report.selected < report.count);
+            try expect(report.split_k_index == null and report.split_k_five_index == null);
+            if (report.extra_split_index) |i| {
+                try expect(Probe.attempted and i > 0 and i < report.count);
+                try expect(report.extra_split_parts == parts and report.workspace_bytes[i] >= bytes);
+                try expect(report.median_ns[i] > 0);
+            } else try expect(report.extra_split_parts == 0);
+            try expect(report.selectedParts() == (if (report.extra_split_index == report.selected) parts else 0));
+            for (report.workspace_bytes[0..report.count]) |size| try expect(size <= opts.workspace_limit);
+            try expect(model.workspace_bytes == report.workspace_bytes[report.selected]);
+
+            var req = try model.request(&d);
+            defer req.deinit();
+            @memset(output, std.math.nan(f32));
+            try req.run(input, output);
+            for (output, 0..) |v, i| {
+                const r = @as(f32, @floatFromInt(i / width % 7)) - 3;
+                const c = @as(f32, @floatFromInt(i % width % 11)) - 5;
+                try expect(v == @max(0, r * c + 1 + bias[i % width]));
+            }
+        }
+    }
+}

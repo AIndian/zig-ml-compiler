@@ -204,8 +204,12 @@ pub fn Auto(comptime Model: type) type {
 
             // Tuning allocates one input, one output and the bounded workspace
             // before the request exists. Restrict it to one full product.
-            const wide = single_product and !hit and options.tune_wide and key.split_k and
-                tune.canSplit(Model.plan.tensors[0].shape.rows, Model.plan.tensors[0].shape.cols, Model.plan.tensors[Model.plan.steps[0].result].shape.cols, limit, 4);
+            const wide = single_product and !hit and options.tune_wide and key.split_k and blk: {
+                const shape = Model.plan.tensors[0].shape;
+                const n = Model.plan.tensors[Model.plan.steps[0].result].shape.cols;
+                break :blk tune.canSplit(shape.rows, shape.cols, n, limit, 4) or
+                    tune.extraSplitParts(shape.rows, shape.cols, n, limit) != 0;
+            };
             self.gpu = try cuda.prepare(api, Model.plan, self.params, .{
                 .workspace_limit = limit,
                 .tune_latency = wide,
@@ -280,7 +284,7 @@ pub fn Auto(comptime Model: type) type {
                 const g = &self.gpu.?.products[0];
                 const t = g.tuning;
                 self.decision.tuned_wide = true;
-                self.decision.split_parts = if (t.split_k_five_index == t.selected) 5 else if (t.split_k_index == t.selected) 4 else 0;
+                self.decision.split_parts = t.selectedParts();
                 if (self.decision.device == .cuda)
                     selection = .{ .algo = g.algorithm, .id = g.algorithm_id, .fused = g.fused };
             }

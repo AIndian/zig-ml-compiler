@@ -50,9 +50,23 @@ def eligible_dense128(case, width128=False):
     return kind == "sweep" and k == n == 128 and m <= (256 if width128 else 64)
 
 
-def latency_case(case):
+def eligible_tiny(case):
     kind, m, k, n = case
-    return kind in ("large", "sweep") and 2**29 <= m*k*n < 2**32
+    return kind == "tiny" and m <= 32 and k <= 16 and n <= 16
+
+
+def extra_parts(case):
+    kind, m, k, n = case
+    if kind == "large" and m == k == n == 1024:
+        return 2
+    if kind == "sweep" and k == n == 2048:
+        return {16: 10, 64: 5}.get(m, 0)
+    return 0
+
+
+def latency_case(case, extended=False):
+    kind, m, k, n = case
+    return (kind in ("large", "sweep") and 2**29 <= m*k*n < 2**32) or (extended and extra_parts(case) != 0)
 
 
 def validate_submission(record, expected, burst=False):
@@ -83,7 +97,9 @@ def validate_tuning(row, latency):
     tail = row.get("tail_tuning", False)
     require(type(tail) is bool and (not tail or (latency and row.get("split_k_enabled") is True
             and "split_k_five_index" in t)), "missing tail tuning evidence")
-    limit = (10 if tail else 8) << 20
+    extended = row.get("extended_tuning", False)
+    case = tuple(row["case"][field] for field in ("kind", "m", "k", "n")) if extended else None
+    limit = (10 if tail and (not extended or latency_case(case)) else 8) << 20
     count, selected = t["count"], t["selected"]
     times = t["median_ns"][:count]
     workspace = t["workspace_bytes"][:count]
@@ -95,6 +111,16 @@ def validate_tuning(row, latency):
     best = times.index(min(times))
     split = t.get("split_k_index")
     five = t.get("split_k_five_index")
+    extra = t.get("extra_split_index")
+    parts = t.get("extra_split_parts", 0)
+    require(("extra_split_index" in t) == ("extra_split_parts" in t) == extended
+            and type(parts) is int, "missing extended tuning evidence")
+    if extra is None:
+        require(parts == 0, "unexpected extra split parts")
+    else:
+        require(tail and type(extra) is int and 0 < extra < count and split is None and five is None
+                and parts == extra_parts(case) > 0 and workspace[extra] >= parts * case[1] * case[3] * 4,
+                "invalid extra split candidate")
     if row.get("split_k_enabled"):
         require(latency and "split_k_index" in t and "window_p95_ns" in t, "missing split-K evidence")
     if five is not None:
@@ -158,6 +184,9 @@ def validate_case(row, case, rep, balanced=False):
         require(type(row["dense128"]) is bool and
                 (not row["dense128"] or (eligible_dense128(case, width128) or residual) and row["workspace_bytes"] == 0),
                 "invalid dense128 dispatch")
+    tiny = row.get("tiny", False)
+    require(type(tiny) is bool and (not tiny or (eligible_tiny(case) and row["workspace_bytes"] == 0)),
+            "invalid tiny dispatch")
     captured = "captured_completion" in row
     if width128:
         mapped = row["mapped_output_bytes"]
@@ -175,7 +204,7 @@ def validate_case(row, case, rep, balanced=False):
                 "invalid host transfer sizes")
     if "timed_replay" in row:
         require(row.get("replay") is True and type(row["timed_replay"]) is bool
-                and row["timed_replay"] is row.get("dense128"), "invalid timed replay")
+                and row["timed_replay"] is (tiny or row.get("dense128")), "invalid timed replay")
     if "queued_width" in row:
         width = 24 if captured and row.get("dense128") else 8
         require(row.get("replay") is True and row.get("queued_replay") is True
@@ -190,8 +219,11 @@ def validate_case(row, case, rep, balanced=False):
     schedule = execution_order(order, balanced and kind == "sweep")
     require(row.get("mode_order", None if balanced else order) == schedule,
             "missing or incorrect timing block order")
+    extended = row.get("extended_tuning", False)
+    if "extended_tuning" in row:
+        require(extended is True and "tail_tuning" in row, "invalid extended tuning policy")
     if "tail_tuning" in row:
-        require(row["tail_tuning"] is latency_case(case) and row.get("tune_latency") is row["tail_tuning"],
+        require(row["tail_tuning"] is latency_case(case, extended) and row.get("tune_latency") is row["tail_tuning"],
                 "invalid tail tuning policy")
     if "submission" in row or "submission_threads" in row:
         # Only single resident calls use the helper. Each balanced block warms up separately.
@@ -263,14 +295,17 @@ def validate_case(row, case, rep, balanced=False):
         if "tuned_wide" in d or "split_parts" in d:
             wide = k >= 1024 and k % 4 == 0 and m % 128 == 0 and n % 128 == 0 and min(m, n) <= k // 2 and m * n * 16 <= 8 << 20
             parts = d.get("split_parts")
-            require(d.get("tuned_wide") is wide and type(parts) is int and parts in (0, 4, 5)
+            extra = extra_parts(case) if extended else 0
+            allowed = (0, extra) if extra else (0, 4, 5)
+            wide = wide or extra != 0
+            require(d.get("tuned_wide") is wide and type(parts) is int and parts in allowed
                     and (not parts or wide) and type(d.get("workspace_bytes")) is int
                     and m * n * parts * 4 <= d["workspace_bytes"] <= 8 << 20,
                     "invalid automatic wide tuning")
     latency = row.get("tune_latency", False)
     if "split_k_enabled" in row:
         require(row["split_k_enabled"] is latency, "invalid split-K policy")
-    require(type(latency) is bool and (not latency or latency_case(case)), "invalid latency tuning policy")
+    require(type(latency) is bool and (not latency or latency_case(case, extended)), "invalid latency tuning policy")
     if kind == "large" or latency:
         validate_tuning(row, latency)
     elif "tune_latency" in row:
@@ -323,7 +358,7 @@ def collect(zig, repetitions, balanced=False):
                 processor=common.cpu_name(), build=BUILD, processes=repetitions, balanced=balanced, replay=True,
                 tune_latency=True, latency_windows=3, queued_replay=True, queued_width=8, split_k=True, adaptive_submission=True,
                 tail_tuning=True, width128=True, compact_weights=True, kernel_transfers=True, timed_replay=True,
-                captured_completion=True, packed_queue_width=24, auto_wide=True,
+                captured_completion=True, packed_queue_width=24, auto_wide=True, extended_tuning=True,
                 gpu_snapshot_fields=["utilization_percent", "used_MiB", "temperature_C"])
     if shutil.which("nvidia-smi"):
         meta["gpus"] = output("nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total",
@@ -350,6 +385,10 @@ def collect(zig, repetitions, balanced=False):
                     require("staged_bytes" in row, "missing host transfer sizes")
                     require("timed_replay" in row, "missing timed replay")
                     require("captured_completion" in row, "missing captured completion")
+                    require("tiny" in row, "missing tiny dispatch")
+                    require(row.get("extended_tuning") is True, "missing extended tuning")
+                    if eligible_tiny(case):
+                        meta.setdefault("tiny", row["tiny"])
                     if case[0] == "sweep":
                         require("tuned_wide" in row["decision"], "missing automatic wide tuning")
                         require("cpu_compact" in row["decision"], "missing compact CPU weight flag")
@@ -446,6 +485,11 @@ def summarize(data, *, release=False):
         require(meta.get("captured_completion") is True and meta.get("timed_replay") is True
                 and type(meta.get("packed_queue_width")) is int and meta["packed_queue_width"] == 24,
                 "invalid captured completion metadata")
+    if "extended_tuning" in meta:
+        require(meta["extended_tuning"] is True and meta.get("auto_wide") is True,
+                "invalid extended tuning metadata")
+    if "tiny" in meta:
+        require(type(meta["tiny"]) is bool and meta.get("timed_replay") is True, "invalid tiny metadata")
     if "auto_wide" in meta:
         require(meta["auto_wide"] is True and meta.get("captured_completion") is True,
                 "invalid automatic wide tuning metadata")
@@ -458,6 +502,9 @@ def summarize(data, *, release=False):
             require(("queued_width" in row) == ("queued_width" in meta), "inconsistent FP32 queued replay records")
             require(("staged_bytes" in row) == ("kernel_transfers" in meta), "inconsistent host transfer records")
             require(("timed_replay" in row) == ("timed_replay" in meta), "inconsistent timed replay records")
+            require(("tiny" in row) == ("tiny" in meta) and
+                    row.get("tiny", False) is (meta.get("tiny", False) and eligible_tiny(case)),
+                    "inconsistent tiny records")
             require(("captured_completion" in row) == ("captured_completion" in meta),
                     "inconsistent captured completion records")
             if case[0] == "sweep":
@@ -466,9 +513,12 @@ def summarize(data, *, release=False):
             require(("split_k_enabled" in row) == ("split_k" in meta), "inconsistent split-K records")
             require(("submission" in row) == ("adaptive_submission" in meta), "inconsistent submission records")
             require(("tail_tuning" in row) == ("tail_tuning" in meta), "inconsistent tail tuning records")
+            require(("extended_tuning" in row) == ("extended_tuning" in meta),
+                    "inconsistent extended tuning records")
             require(("mapped_output_bytes" in row) == ("width128" in meta), "inconsistent mapped output records")
             require(("tune_latency" in row) == ("tune_latency" in meta)
-                    and row.get("tune_latency", False) is (meta.get("tune_latency", False) and latency_case(case)),
+                    and row.get("tune_latency", False) is (meta.get("tune_latency", False)
+                    and latency_case(case, meta.get("extended_tuning", False))),
                     "inconsistent latency tuning records")
             residual = meta.get("residual128", False) and case[0] == "residual"
             require(("residual128" in row) == ("residual128" in meta)
