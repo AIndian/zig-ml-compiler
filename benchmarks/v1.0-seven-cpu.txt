@@ -1,0 +1,24 @@
+m=16 k=n=512 warmup=24/block samples=500 exact fixture OK
+rows=8 vectors=2 unroll=1 panel-first median=29.600us p95=35.500us default
+rows=8 vectors=2 unroll=2 panel-first median=29.100us p95=41.400us
+rows=8 vectors=2 unroll=4 panel-first median=29.000us p95=41.700us
+rows=8 vectors=2 unroll=1 group-first median=29.300us p95=44.900us
+rows=8 vectors=2 unroll=2 group-first median=29.100us p95=44.000us
+rows=4 vectors=4 unroll=1 panel-first median=30.500us p95=41.100us
+rows=4 vectors=4 unroll=2 panel-first median=30.000us p95=40.400us
+rows=4 vectors=4 unroll=1 group-first median=29.900us p95=33.500us
+rows=4 vectors=2 unroll=2 panel-first median=32.600us p95=35.000us
+rows=16 vectors=1 unroll=1 panel-first median=31.800us p95=62.000us
+rows=2 vectors=8 unroll=1 panel-first median=34.300us p95=40.100us
+m=256 k=n=128 warmup=24/block samples=500 exact fixture OK
+rows=8 vectors=2 unroll=1 panel-first median=30.300us p95=31.200us default
+rows=8 vectors=2 unroll=2 panel-first median=30.000us p95=30.500us
+rows=8 vectors=2 unroll=4 panel-first median=29.900us p95=30.200us
+rows=8 vectors=2 unroll=1 group-first median=30.300us p95=30.800us
+rows=8 vectors=2 unroll=2 group-first median=29.900us p95=30.800us
+rows=4 vectors=4 unroll=1 panel-first median=31.100us p95=33.100us
+rows=4 vectors=4 unroll=2 panel-first median=30.800us p95=31.100us
+rows=4 vectors=4 unroll=1 group-first median=32.000us p95=32.600us
+rows=4 vectors=2 unroll=2 panel-first median=33.900us p95=34.500us
+rows=16 vectors=1 unroll=1 panel-first median=34.800us p95=40.200us
+rows=2 vectors=8 unroll=1 panel-first median=35.000us p95=38.600us

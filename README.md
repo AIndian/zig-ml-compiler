@@ -2,21 +2,19 @@
 
 A Zig compiler for dense neural networks on CPUs and NVIDIA GPUs. The v1.0
 development build tests 22 workloads, exercises private CUDA context loss,
-and verifies signed packages during rollback. On a Ryzen 7 9800X3D and
-RTX 5090, [three consecutive runs](benchmarks/FORTY.md) passed **75/75**
-automatic dispatch trials each under normal scheduling. Each passed both
-GPU throughput targets and all 15 shape checks.
+and verifies signed packages during rollback.
 
-The [latency review](benchmarks/FORTY.md) cleared **35 of 40** repeated
-regressions, including all original host, queued and automatic checks.
-At 256 × 2048, automatic p95 fell from 504.1 to **333.9 µs**.
-The GPU runner can reuse a tuned cuBLASLt algorithm after checking it
-against the current weights and workspace.
+**Production release is on hold.** On a Ryzen 7 9800X3D and RTX 5090 the
+[latest runs](benchmarks/SEVEN.md) scored **74/75, 71/75 and 72/75** under
+normal scheduling. All 45 shape checks and six GPU throughput checks passed.
+The [previous build](benchmarks/FORTY.md) scored 75/75 three times in the
+earlier series and 73/75 in a fresh control.
 
-**Production release is on hold.** Five original resident GPU checks and
-two new checks still exceed their limits. This build passed a 60-second
-stress test and both recovery tests. The [24-hour endurance run](benchmarks/AUTO95.md#full-day-validation)
-with 2.063 billion verified predictions covers the previous build.
+The residual median met its limit three times. Direct 1024-square p95
+passed once. Five resident p95 checks and 23 other metrics exceeded their
+limits in all three runs. This build passed a 60-second stress test and
+both recovery tests. The [24-hour endurance run](benchmarks/AUTO95.md#full-day-validation)
+with 2.063 billion verified predictions covers an earlier build.
 
 The compiler imports fixed-shape ONNX models and exposes a versioned C interface.
 The Zig API also supports measured device selection, cuBLASLt
@@ -36,6 +34,7 @@ Both paths use the same shape checks, fusion rules and memory planner.
 - [Packaging and rollback](docs/PACKAGING.md) explains archive creation, signing, verification and restoring an earlier build.
 - [GPU p95 and normal scheduling](benchmarks/POOLED_P95.md) covers residual fusion, latency tuning, queued replay and all nine new CPU and GPU runs.
 - [Resident GPU latency](benchmarks/RESIDENT.md) reports the 256 × 2048 split-K experiment, six qualification runs and the remaining release risks.
+- [Seven GPU checks](benchmarks/SEVEN.md) compares both candidates with the previous build and a same-day control.
 - [Latency review](benchmarks/FORTY.md) tracks all 40 original flags, new regressions and each build’s dispatch score.
 - [Automatic dispatch and endurance](benchmarks/AUTO95.md) covers both CPU p95 targets, paired timings and the full comparison across 22 workloads.
 - [Width-128 host and resident latency](benchmarks/NARROW.md) reports mapped output, packed replay, paired results and all six qualification runs.

@@ -1,5 +1,7 @@
 # Tracking 40 latency regressions
 
+The [follow-up measurements](SEVEN.md) cover the seven outstanding GPU checks, a repeat of this build and two new candidates.
+
 December 29–30, 2026 · [Measured source](https://github.com/AIndian/zig-ml-compiler/tree/a77ae1272524950bfceb163671c50ee228d600aa) · [Previous results](AUTO95.md) · [Qualification](../docs/QUALIFICATION.md#performance-qualification)
 
 **Three consecutive 75/75 runs. Production remains on hold.** Under normal scheduling the final build passed all 225 dispatch trials, all 45 shape checks and all six GPU throughput checks. It cleared 35 of the 40 original repeated flags. Of those, 33 met their limits in every run. At 4 × 2048, automatic p95 passed twice and resident p95 passed once. Five original resident checks and two new checks exceeded their limits in every run.
