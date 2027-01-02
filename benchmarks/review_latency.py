@@ -49,7 +49,7 @@ def score(data, seen):
     return passes
 
 
-def series(paths, seen):
+def series(paths, seen, *, observe=None):
     qualify.require(len(paths) == 3, "expected three matrices")
     expected = None
     runs = []
@@ -68,6 +68,8 @@ def series(paths, seen):
         with redirect_stdout(StringIO()):
             released = qualify.summarize(data, release=True)
         trials = score(data, seen)
+        if observe is not None:
+            observe(data)
         print(path.name, f"{trials}/75", "release PASS" if released else "release HOLD")
         perfect &= released and trials == 75
         runs.append(compare_tails.metrics(data, pool))

@@ -48,6 +48,18 @@ class ReviewSeven(unittest.TestCase):
             ((("large", 1024, 1024, 1024), "direct", 1), "p95"),
         })
 
+    def test_paired_diagnostics_use_strict_limits_and_worker_local_intervals(self):
+        result = dict(wall_ns=[40001, 40000, 50000, 40000, 40000, 40000, 60000],
+                      event_ns=[40000, 20000, 38000, 40000, 40000, 40000, 41000])
+        self.assertEqual(review.block_counts(result, 40000 * 100), (7, 3, 1, 1, 1, 2, 0))
+        # With 20 observations one exceedance still puts p95 at the limit.
+        clean = dict(wall_ns=[40001] + [40000] * 19, event_ns=[40001] * 20)
+        self.assertEqual(review.block_counts(clean, 40000 * 100), (20, 1, 1, 0, 0, 0, 1))
+        with self.assertRaisesRegex(ValueError, "paired GPU"):
+            review.block_counts(clean | dict(event_ns=[1]), 40000 * 100)
+        with self.assertRaisesRegex(ValueError, "paired GPU"):
+            review.block_counts(dict(wall_ns=[], event_ns=[]), 40000 * 100)
+
     def test_threshold_ties_and_one_miss(self):
         self.assertTrue(self.check(revision=self.env[0])[0])
         self.runs[1][self.resident, "wall_ns"]["median"] += 1

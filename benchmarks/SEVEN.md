@@ -1,5 +1,7 @@
 # Seven GPU latency checks
 
+The [January confirmation](SEVEN_CONFIRM.md) repeated these checks on the same compiler code. It passed 225/225 dispatch trials and two of seven GPU latency targets consistently.
+
 December 30, 2026 – January 2, 2027 · [Measured source](https://github.com/AIndian/zig-ml-compiler/tree/6005c8c5c49ebf4ad2260038e71c1ed2cde7119b) · [Previous results](FORTY.md) · [Qualification](../docs/QUALIFICATION.md#performance-qualification)
 
 **Release remains on hold.** Under normal scheduling, the guarded build passed **74/75, 71/75 and 72/75** automatic dispatch trials. All 45 shape checks and six throughput checks passed. The residual median met its 12.495 µs limit three times. Direct 1024-square p95 passed once. Five resident p95 checks missed all three times. The full scan also found 23 other repeated misses against the original reference.

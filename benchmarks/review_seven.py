@@ -34,10 +34,35 @@ def references(seen):
     return base, reference, original, targets
 
 
-def review(paths, revision=None):
+def block_counts(result, limit100):
+    """Compare paired wall and event samples. Never join intervals across workers."""
+    wall, event = result["wall_ns"], result["event_ns"]
+    require(len(wall) == len(event) > 0, "missing paired GPU observations")
+    misses = [i for i, ns in enumerate(wall) if ns * 100 > limit100]
+    return (len(wall), len(misses), sum(event[i] * 100 > limit100 for i in misses),
+            sum(wall[i] - event[i] > 12_000 for i in misses),
+            sum(b - a == 4 for a, b in zip(misses, misses[1:])), max(0, len(misses) - 1),
+            int(latency.qualify.stats(wall)["p95"] * 100 <= limit100))
+
+
+def review(paths, revision=None, diagnose=False):
     seen = set()
     base, reference, original, targets = references(seen)
-    env, runs, _, perfect = latency.series(paths, seen)
+    def limit(key, metric):
+        return median(r[key, "wall_ns"][metric] for r in reference) * (105 if metric == "median" else 110)
+
+    counts = {key: [] for key, metric in targets if metric == "p95"}
+
+    def observe(data):
+        for run in data["runs"]:
+            for row in run["rows"]:
+                case = tuple(row["case"][k] for k in ("kind", "m", "k", "n"))
+                for result in row["results"]:
+                    key = case, result["mode"], result["calls_per_sample"]
+                    if key in counts:
+                        counts[key].append(block_counts(result, limit(key, "p95")))
+
+    env, runs, _, perfect = latency.series(paths, seen, observe=observe if diagnose else None)
     require(base[1:-1] == env[1:-1], "different environments")
     require(revision is None or env[0] == revision, "unexpected checkout revision")
     current = latency.flags(reference, runs)
@@ -50,13 +75,19 @@ def review(paths, revision=None):
         (kind, m, k, n), mode, calls = key
         scale = calls * 1000
         # Keep the same exact comparison as compare_tails.repeated, including group times.
-        limit100 = median(r[key, "wall_ns"][metric] for r in reference) * (105 if metric == "median" else 110)
+        limit100 = limit(key, metric)
         values = [r[key, "wall_ns"][metric] for r in runs]
         hits = sum(t * 100 <= limit100 for t in values)
         group = "New" if target not in targets else "AUTO95" if target in original else "FORTY"
         print(group, kind, f"{m}x{k}x{n}", mode, metric, "|", f"{limit100 / (100 * scale):.4f}", "|",
               *(f"{t / scale:.4f}" for t in values), "|", f"{hits}/3")
         passed += target in targets and hits == 3
+    if diagnose:
+        print("Paired p95 diagnostics. Event and gap counts can overlap. No change to acceptance.")
+        print("Workload MxKxN mode | samples wall-over event-also-over gap-over-12us four-apart intervals workers-within")
+        for ((kind, m, k, n), mode, _), blocks in sorted(counts.items()):
+            require(len(blocks) == 15, "missing worker blocks")
+            print(kind, f"{m}x{k}x{n}", mode, "|", *map(sum, zip(*blocks, strict=True)))
     ok = perfect and passed == 7 and not current
     print(f"Within limit in all runs {passed}/7. Repeated flags cleared {len(targets-current)}/7, "
           f"remaining {len(targets & current)}, new {len(current-targets)}, total {len(current)}")
@@ -68,11 +99,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", type=Path, nargs=3)
     parser.add_argument("--revision", help="Require this exact candidate Git commit SHA")
+    parser.add_argument("--diagnose", action="store_true", help="Count paired GPU delays within each worker")
     parser.add_argument("--enforce", action="store_true",
                         help="Require 75/75, release and all seven limits in every run, plus no new repeated flags")
     args = parser.parse_args(argv)
     try:
-        passed = review(args.files, args.revision)
+        passed = review(args.files, args.revision, args.diagnose)
     except (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, ArithmeticError) as exc:
         parser.error(f"Invalid evidence: {exc}")
     if args.enforce and not passed:
